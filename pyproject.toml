@@ -10,6 +10,7 @@ requires-python = ">=3.12"
 dependencies = [
     "aiogram==3.34.0",
     "aiosqlite==0.22.1",
+    "aiohttp>=3.9,<4",
     "rich>=13.7,<15",
     "cryptography>=46.0.7,<51",
     "psutil>=6.1,<8",

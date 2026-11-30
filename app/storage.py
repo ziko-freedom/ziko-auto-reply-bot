@@ -37,8 +37,11 @@ import aiosqlite
 
 from app.models import (
     DEFAULT_STATUSES,
+    AISettings,
+    AIUsage,
     AppState,
     BusinessConnectionState,
+    ContactInfo,
     DeliveryOutcome,
     OwnerSettings,
     ReplyStep,
@@ -797,17 +800,32 @@ class Database:
 
         from app import schedule
 
-        async with self._write() as conn:
-            await self._ensure_schedule(conn)
-            row = await _fetch_one(conn, "SELECT typing_delay, schedule_mode FROM reply_behaviour WHERE id = 1")
-            hours = await _fetch_all(conn, "SELECT weekday, open_minute, close_minute FROM working_hours")
-            days = await _fetch_all(conn, "SELECT start_date, end_date FROM holidays ORDER BY start_date")
+        # v1.6.1: a plain read. Earlier this took a BEGIN IMMEDIATE write lock and ran DDL on
+        # every incoming message; when the file was busy (backup, CLI, another process) the
+        # call failed, the engine fell back to "no typing pause" and replied instantly.
+        try:
+            async with self._read() as conn:
+                row, hours, days = await self._load_behaviour_rows(conn)
+        except aiosqlite.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            async with self._write() as conn:
+                await self._ensure_schedule(conn)
+            async with self._read() as conn:
+                row, hours, days = await self._load_behaviour_rows(conn)
         return schedule.Behaviour(
             typing_delay=int(row[0]) if row else 0,
             mode=str(row[1]) if row else "always",
             hours={int(h[0]): (None if h[1] is None else (int(h[1]), int(h[2]))) for h in hours},
             holidays=tuple((_date.fromisoformat(d[0]), _date.fromisoformat(d[1])) for d in days),
         )
+
+    @staticmethod
+    async def _load_behaviour_rows(conn: aiosqlite.Connection) -> tuple[Any, list[Any], list[Any]]:
+        row = await _fetch_one(conn, "SELECT typing_delay, schedule_mode FROM reply_behaviour WHERE id = 1")
+        hours = await _fetch_all(conn, "SELECT weekday, open_minute, close_minute FROM working_hours")
+        days = await _fetch_all(conn, "SELECT start_date, end_date FROM holidays ORDER BY start_date")
+        return row, hours, days
 
     async def _upsert_behaviour(self, conn: aiosqlite.Connection, column: str, value: Any) -> None:
         assert column in {"typing_delay", "schedule_mode"}
@@ -911,6 +929,175 @@ class Database:
             await _execute(conn, f"UPDATE brand_names SET {field} = ?, updated_at = ? WHERE id = 1",
                            (name, self._now()))
         return name
+
+
+    # -- optional AI reply engine (v1.7) -------------------------------------------------
+    # Additive, created on demand like the schedule/brand tables: no schema bump, so a
+    # rollback to an earlier release keeps working (it simply never reads these tables).
+    # ``encrypted_api_key`` is opaque ciphertext to this layer -- see app/ai_key.py and
+    # app/ai/engine.py, which hold the encryption key and ever see the plaintext.
+    # Off by default (``enabled = 0``, no key): nothing changes for an owner who does not
+    # open the AI panel.
+    _AI_DDL = (
+        "CREATE TABLE IF NOT EXISTS ai_settings ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)), "
+        "provider TEXT NOT NULL DEFAULT 'anthropic' CHECK (provider IN ('anthropic', 'openai', 'gemini')), "
+        "model TEXT NOT NULL DEFAULT '' CHECK (length(model) <= 100), "
+        "encrypted_api_key TEXT, "
+        "confidence_threshold REAL NOT NULL DEFAULT 0.6 CHECK (confidence_threshold BETWEEN 0 AND 1), "
+        "system_prompt TEXT NOT NULL DEFAULT '' CHECK (length(system_prompt) <= 2000), "
+        "max_tokens INTEGER NOT NULL DEFAULT 300 CHECK (max_tokens BETWEEN 50 AND 2000), "
+        "timeout_seconds INTEGER NOT NULL DEFAULT 8 CHECK (timeout_seconds BETWEEN 1 AND 30), "
+        "updated_at TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS ai_usage ("
+        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+        "total_calls INTEGER NOT NULL DEFAULT 0 CHECK (total_calls >= 0), "
+        "total_tokens INTEGER NOT NULL DEFAULT 0 CHECK (total_tokens >= 0), "
+        "total_failures INTEGER NOT NULL DEFAULT 0 CHECK (total_failures >= 0), "
+        "last_called_at TEXT, "
+        "updated_at TEXT NOT NULL)",
+    )
+
+    async def _ensure_ai(self, conn: aiosqlite.Connection) -> None:
+        for ddl in self._AI_DDL:
+            await _execute(conn, ddl)
+
+    async def get_ai_settings(self) -> AISettings:
+        """Current AI configuration for this bot. Same busy-tolerant read pattern as
+        ``get_reply_behaviour`` -- this is read on every incoming business message when
+        AI is wired in, so it must never take a write lock (and thus never contend with a
+        backup or another process) just to return the current (possibly still-default,
+        still-disabled) settings."""
+        try:
+            async with self._read() as conn:
+                row = await _fetch_one(
+                    conn, "SELECT enabled, provider, model, encrypted_api_key, "
+                          "confidence_threshold, system_prompt, max_tokens, timeout_seconds "
+                          "FROM ai_settings WHERE id = 1",
+                )
+        except aiosqlite.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            row = None
+        if row is None:
+            return AISettings()
+        return AISettings(
+            enabled=bool(row[0]), provider=row[1], model=row[2], encrypted_api_key=row[3],
+            confidence_threshold=float(row[4]), system_prompt=row[5],
+            max_tokens=int(row[6]), timeout_seconds=int(row[7]),
+        )
+
+    async def _upsert_ai(self, conn: aiosqlite.Connection, column: str, value: Any) -> None:
+        now = self._now()
+        await _execute(
+            conn,
+            f"INSERT INTO ai_settings (id, {column}, updated_at) VALUES (1, ?, ?) "
+            f"ON CONFLICT (id) DO UPDATE SET {column} = excluded.{column}, updated_at = excluded.updated_at",
+            (value, now),
+        )
+
+    async def set_ai_enabled(self, enabled: bool) -> AISettings:
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            if enabled:
+                row = await _fetch_one(conn, "SELECT encrypted_api_key FROM ai_settings WHERE id = 1")
+                if row is None or not row[0]:
+                    raise InvalidReplyTextError("set an API key before enabling the AI reply engine")
+            await self._upsert_ai(conn, "enabled", 1 if enabled else 0)
+        return await self.get_ai_settings()
+
+    async def set_ai_provider(self, provider: str, *, model: str = "") -> AISettings:
+        if provider not in ("anthropic", "openai", "gemini"):
+            raise InvalidReplyTextError("provider must be anthropic, openai or gemini")
+        if len(model) > 100:
+            raise InvalidReplyTextError("model name must be at most 100 characters")
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            await self._upsert_ai(conn, "provider", provider)
+            await self._upsert_ai(conn, "model", model)
+        return await self.get_ai_settings()
+
+    async def set_ai_api_key(self, encrypted_api_key: str) -> AISettings:
+        """Store an already-encrypted key. This layer never sees the plaintext (see
+        app/ai_key.py); it only persists and returns the opaque ciphertext."""
+        if not encrypted_api_key:
+            raise InvalidReplyTextError("encrypted API key must not be empty")
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            await self._upsert_ai(conn, "encrypted_api_key", encrypted_api_key)
+        return await self.get_ai_settings()
+
+    async def clear_ai_api_key(self) -> AISettings:
+        """Remove the stored key and turn the engine off (never leave it enabled with no
+        key: that would be a silent fallback on every message, indistinguishable from the
+        engine being misconfigured)."""
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            await self._upsert_ai(conn, "encrypted_api_key", None)
+            await self._upsert_ai(conn, "enabled", 0)
+        return await self.get_ai_settings()
+
+    async def set_ai_confidence_threshold(self, threshold: float) -> AISettings:
+        if not 0.0 <= float(threshold) <= 1.0:
+            raise InvalidReplyTextError("confidence threshold must be between 0 and 1")
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            await self._upsert_ai(conn, "confidence_threshold", float(threshold))
+        return await self.get_ai_settings()
+
+    async def set_ai_system_prompt(self, prompt: str) -> AISettings:
+        cleaned = (prompt or "").strip()
+        if len(cleaned) > 2000:
+            raise InvalidReplyTextError("system prompt must be at most 2000 characters")
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            await self._upsert_ai(conn, "system_prompt", cleaned)
+        return await self.get_ai_settings()
+
+    async def set_ai_limits(self, *, max_tokens: int, timeout_seconds: int) -> AISettings:
+        if not 50 <= int(max_tokens) <= 2000:
+            raise InvalidReplyTextError("max_tokens must be between 50 and 2000")
+        if not 1 <= int(timeout_seconds) <= 30:
+            raise InvalidReplyTextError("timeout_seconds must be between 1 and 30")
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            await self._upsert_ai(conn, "max_tokens", int(max_tokens))
+            await self._upsert_ai(conn, "timeout_seconds", int(timeout_seconds))
+        return await self.get_ai_settings()
+
+    async def get_ai_usage(self) -> AIUsage:
+        try:
+            async with self._read() as conn:
+                row = await _fetch_one(
+                    conn, "SELECT total_calls, total_tokens, total_failures, last_called_at "
+                          "FROM ai_usage WHERE id = 1",
+                )
+        except aiosqlite.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+            row = None
+        if row is None:
+            return AIUsage()
+        return AIUsage(total_calls=int(row[0]), total_tokens=int(row[1]),
+                       total_failures=int(row[2]), last_called_at=row[3])
+
+    async def record_ai_usage(self, *, tokens: int, success: bool) -> None:
+        """Aggregate counters only -- never per-message detail, never message content."""
+        now = self._now()
+        async with self._write() as conn:
+            await self._ensure_ai(conn)
+            await _execute(
+                conn,
+                "INSERT INTO ai_usage (id, total_calls, total_tokens, total_failures, "
+                "last_called_at, updated_at) VALUES (1, 1, ?, ?, ?, ?) "
+                "ON CONFLICT (id) DO UPDATE SET total_calls = ai_usage.total_calls + 1, "
+                "total_tokens = ai_usage.total_tokens + excluded.total_tokens, "
+                "total_failures = ai_usage.total_failures + excluded.total_failures, "
+                "last_called_at = excluded.last_called_at, updated_at = excluded.updated_at",
+                (max(0, int(tokens)), 0 if success else 1, now, now),
+            )
+
 
     # -- daily owner report (v1.6) ------------------------------------------------------
     _REPORT_DDL = (
@@ -1160,11 +1347,27 @@ class Database:
         return await self.get_owner_settings()
 
     async def add_reply_exception(self, chat_id: int) -> None:
+        """Block this contact. Shared by the legacy "🚫 استثناهای پاسخ" panel and the
+        newer segment control (set_contact_segment) -- both ultimately call this, so
+        blocking a contact through EITHER entry point also resets any stored "vip" flag
+        to "normal". Without this, a VIP contact blocked via the older panel and later
+        unblocked via that same older panel would silently reappear as VIP, never having
+        gone through set_contact_segment to reset it. Only updates a contacts row that
+        already exists; never creates one just for this (a chat ID blocked without ever
+        being added to the contact list stays that way)."""
+        now = self._now()
         async with self._write() as conn:
             await _execute(
                 conn,
                 "INSERT OR IGNORE INTO reply_exceptions (chat_id, created_at) VALUES (?, ?)",
-                (int(chat_id), self._now()),
+                (int(chat_id), now),
+            )
+            await self._ensure_contacts(conn)
+            await _execute(
+                conn,
+                "UPDATE contacts SET segment = 'normal', updated_at = ? WHERE chat_id = ? "
+                "AND segment != 'normal'",
+                (now, int(chat_id)),
             )
 
     async def remove_reply_exception(self, chat_id: int) -> bool:
@@ -1181,6 +1384,199 @@ class Database:
         async with self._read() as conn:
             rows = await _fetch_all(conn, "SELECT chat_id FROM reply_exceptions ORDER BY chat_id")
         return [int(row[0]) for row in rows]
+
+    # -- basic CRM: owner-authored contact notes/labels (v1.8) --------------------------
+    # Additive, created on demand like ai_settings/reply_behaviour: no schema version bump,
+    # a rollback to an earlier release simply never reads this table.
+    #
+    # PRIVACY: chat_id is the only field ever derived from Telegram. label/note are
+    # free text the business owner types in the admin panel about a contact they already
+    # know the numeric chat ID of (same convention as reply_exceptions). Nothing here is
+    # ever populated from a contact's own messages -- see SECURITY.md section 3b.
+    # Stored only in the contacts.segment column: "blocked" is NEVER written here -- it is
+    # fully delegated to the existing reply_exceptions table (see get_contact_segment /
+    # set_contact_segment below), so there is exactly one place that remembers a blocked
+    # contact, not two. A contact row may still exist with no interesting segment at all
+    # (just a label/note); that is "normal".
+    _STORED_SEGMENTS = ("normal", "vip")
+    # The full tri-state exposed to callers (ContactInfo.segment / get_contact_segment).
+    SEGMENTS = ("normal", "vip", "blocked")
+
+    _CONTACTS_DDL = (
+        "CREATE TABLE IF NOT EXISTS contacts ("
+        "chat_id    INTEGER PRIMARY KEY, "
+        "label      TEXT NOT NULL DEFAULT '' CHECK (length(label) <= 32), "
+        "note       TEXT NOT NULL DEFAULT '' CHECK (length(note) <= 500), "
+        "segment    TEXT NOT NULL DEFAULT 'normal' CHECK (segment IN ('normal', 'vip')), "
+        "updated_at TEXT NOT NULL) WITHOUT ROWID",
+    )
+
+    async def _ensure_contacts(self, conn: aiosqlite.Connection) -> None:
+        for ddl in self._CONTACTS_DDL:
+            await _execute(conn, ddl)
+        # Upgrade a contacts table created before the segment column existed (v1.8.0):
+        # idempotent, cheap (one PRAGMA read), and never touches an already-upgraded table.
+        columns = {row["name"] for row in await _fetch_all(conn, "PRAGMA table_info(contacts)")}
+        if "segment" not in columns:
+            await _execute(
+                conn,
+                "ALTER TABLE contacts ADD COLUMN segment TEXT NOT NULL DEFAULT 'normal' "
+                "CHECK (segment IN ('normal', 'vip'))",
+            )
+
+    @staticmethod
+    def _contact_from_row(row: aiosqlite.Row, *, blocked: bool) -> ContactInfo:
+        stored_segment = row[4] if len(row) > 4 else "normal"
+        segment = "blocked" if blocked else stored_segment
+        return ContactInfo(chat_id=int(row[0]), label=row[1], note=row[2],
+                           updated_at=row[3], segment=segment)
+
+    async def _fetch_contacts(self, sql: str, params: Sequence[Any] = ()) -> list[aiosqlite.Row]:
+        """Read helper shared by get_contact / list_contacts / get_contact_segment.
+
+        BUG FIXED HERE (found by tests/test_contacts_storage.py::
+        test_contacts_table_upgrades_in_place_when_segment_column_is_missing on a real
+        server run, 2026-11-30): a database created before the segment column existed
+        (v1.8.0) made every READ path hit ``OperationalError: no such column: segment``,
+        which was being swallowed and treated as "no rows" -- silently hiding every
+        existing contact's label and note from get_contact/list_contacts until some
+        unrelated WRITE happened to run _ensure_contacts first. Reads must upgrade the
+        table themselves, not rely on a write having already happened.
+        A genuinely missing table (no contacts have ever been created) is NOT an error:
+        that legitimately means zero rows, with nothing to upgrade.
+        """
+        try:
+            async with self._read() as conn:
+                return await _fetch_all(conn, sql, params)
+        except aiosqlite.OperationalError as exc:
+            text = str(exc).lower()
+            if "no such table" in text:
+                return []
+            if "no such column" not in text:
+                raise
+        # Legacy (pre-segment) table: upgrade in place, then retry. Never reached for a
+        # table that does not exist at all (handled above without a write).
+        async with self._write() as conn:
+            await self._ensure_contacts(conn)
+        async with self._read() as conn:
+            return await _fetch_all(conn, sql, params)
+
+    async def get_contact(self, chat_id: int) -> ContactInfo | None:
+        blocked = await self.is_reply_exception(chat_id)
+        rows = await self._fetch_contacts(
+            "SELECT chat_id, label, note, updated_at, segment FROM contacts WHERE chat_id = ?",
+            (int(chat_id),),
+        )
+        if rows:
+            return self._contact_from_row(rows[0], blocked=blocked)
+        if blocked:
+            # Blocked purely through the legacy "🚫 استثناهای پاسخ" panel / add_reply_exception,
+            # with no contacts row (label/note) ever created for this chat ID. Still a real,
+            # reportable segment -- synthesize a minimal ContactInfo rather than hiding it.
+            return ContactInfo(chat_id=int(chat_id), segment="blocked")
+        return None
+
+    async def list_contacts(self) -> list[ContactInfo]:
+        blocked_ids = set(await self.list_reply_exceptions())
+        rows = await self._fetch_contacts(
+            "SELECT chat_id, label, note, updated_at, segment FROM contacts ORDER BY updated_at DESC",
+        )
+        seen = {int(row[0]) for row in rows}
+        contacts = [self._contact_from_row(row, blocked=int(row[0]) in blocked_ids) for row in rows]
+        # Contacts blocked only through the legacy exceptions panel (no contacts row at all).
+        contacts += [ContactInfo(chat_id=cid, segment="blocked")
+                     for cid in sorted(blocked_ids - seen)]
+        return contacts
+
+    async def get_contact_segment(self, chat_id: int) -> str:
+        """The tri-state segment ("normal" / "vip" / "blocked"). "blocked" always wins and
+        is read from the existing reply_exceptions table -- the single source of truth for
+        blocking, shared with the "🚫 استثناهای پاسخ" panel; nothing new to keep in sync."""
+        if await self.is_reply_exception(chat_id):
+            return "blocked"
+        rows = await self._fetch_contacts("SELECT segment FROM contacts WHERE chat_id = ?", (int(chat_id),))
+        return str(rows[0][0]) if rows else "normal"
+
+    async def set_contact_segment(self, chat_id: int, segment: str) -> ContactInfo:
+        """Set the tri-state segment. Always leaves the system in ONE consistent state:
+        choosing "blocked" drives the existing reply_exceptions mechanism (and resets the
+        stored column to "normal", so if the contact is later unblocked through the OLDER
+        exceptions panel instead of this one, they come back as "normal", not a stale
+        resurrected "vip"); choosing "vip" or "normal" removes any reply_exceptions
+        membership (a contact cannot be both blocked and anything else) and stores the
+        choice in the contacts table.
+        """
+        if segment not in self.SEGMENTS:
+            raise InvalidReplyTextError("segment must be normal, vip or blocked")
+        chat_id = int(chat_id)
+        if segment == "blocked":
+            await self.add_reply_exception(chat_id)
+            stored = "normal"
+        else:
+            await self.remove_reply_exception(chat_id)
+            stored = segment
+        now = self._now()
+        async with self._write() as conn:
+            await self._ensure_contacts(conn)
+            await _execute(
+                conn,
+                "INSERT INTO contacts (chat_id, segment, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (chat_id) DO UPDATE SET segment = excluded.segment, updated_at = excluded.updated_at",
+                (chat_id, stored, now),
+            )
+        contact = await self.get_contact(chat_id)
+        assert contact is not None  # pragma: no cover - just inserted/blocked above
+        return contact
+
+    @staticmethod
+    def _validate_label(label: str) -> str:
+        cleaned = " ".join((label or "").split())
+        if len(cleaned) > 32:
+            raise InvalidReplyTextError("contact label must be at most 32 characters")
+        return cleaned
+
+    @staticmethod
+    def _validate_note(note: str) -> str:
+        cleaned = (note or "").strip()
+        if len(cleaned) > 500:
+            raise InvalidReplyTextError("contact note must be at most 500 characters")
+        return cleaned
+
+    async def set_contact_label(self, chat_id: int, label: str) -> ContactInfo:
+        clean = self._validate_label(label)
+        now = self._now()
+        async with self._write() as conn:
+            await self._ensure_contacts(conn)
+            await _execute(
+                conn,
+                "INSERT INTO contacts (chat_id, label, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (chat_id) DO UPDATE SET label = excluded.label, updated_at = excluded.updated_at",
+                (int(chat_id), clean, now),
+            )
+        contact = await self.get_contact(chat_id)
+        assert contact is not None  # pragma: no cover - just inserted above
+        return contact
+
+    async def set_contact_note(self, chat_id: int, note: str) -> ContactInfo:
+        clean = self._validate_note(note)
+        now = self._now()
+        async with self._write() as conn:
+            await self._ensure_contacts(conn)
+            await _execute(
+                conn,
+                "INSERT INTO contacts (chat_id, note, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (chat_id) DO UPDATE SET note = excluded.note, updated_at = excluded.updated_at",
+                (int(chat_id), clean, now),
+            )
+        contact = await self.get_contact(chat_id)
+        assert contact is not None  # pragma: no cover - just inserted above
+        return contact
+
+    async def delete_contact(self, chat_id: int) -> bool:
+        async with self._write() as conn:
+            await self._ensure_contacts(conn)
+            removed = await _execute(conn, "DELETE FROM contacts WHERE chat_id = ?", (int(chat_id),))
+        return removed == 1
 
     async def last_reply_sent_at(self, connection_id: str, chat_id: int) -> datetime | None:
         """Completion time of the latest reply (sent or partial) to this contact, any session."""

@@ -42,6 +42,18 @@ else
   TENANT_KEY="$DATA_DIR/tenant-token.key"
 fi
 TENANT_DIR="$DATA_DIR/tenants"
+# AI provider key location (app/ai_key.py), separate from the tenant-token key above.
+AI_KEY_EXTERNAL=0
+AI_KEY="${ZIKO_AI_KEY_FILE:-}"
+if [[ -z "$AI_KEY" && -r "$ENV_FILE" ]]; then
+  AI_KEY="$(sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\?ZIKO_AI_KEY_FILE=\(.*\)$/\2/p' "$ENV_FILE" | tail -n1 | tr -d "\"'")"
+fi
+if [[ -n "$AI_KEY" && "$AI_KEY" != "$DATA_DIR/ai-provider.key" ]]; then
+  [[ "$AI_KEY" == /* ]] || die "ZIKO_AI_KEY_FILE must be an absolute path."
+  AI_KEY_EXTERNAL=1
+else
+  AI_KEY="$DATA_DIR/ai-provider.key"
+fi
 PY="$APP_DIR/.venv/bin/python"
 [[ -x "$PY" ]] || die "Application Python environment missing: $PY"
 for cmd in systemctl install mv cp mkdir sha256sum find; do command -v "$cmd" >/dev/null || die "Missing command: $cmd"; done
@@ -57,6 +69,7 @@ WAS_ACTIVE=0
 HAD_DB=0
 HAD_REGISTRY=0
 HAD_KEY=0
+HAD_AI_KEY=0
 HAD_TENANTS=0
 # shellcheck disable=SC2317
 cleanup(){ rm -rf -- "$WORK"; }
@@ -72,6 +85,9 @@ rollback(){
     # An external key is never touched by restore, so rollback must not touch it either.
     if [[ "$TENANT_KEY_EXTERNAL" -eq 0 ]]; then
       if [[ -e "$PREVIOUS/tenant-token.key" ]]; then rm -f -- "$TENANT_KEY"; mv -- "$PREVIOUS/tenant-token.key" "$TENANT_KEY"; elif [[ "$HAD_KEY" -eq 0 ]]; then rm -f -- "$TENANT_KEY"; fi
+    fi
+    if [[ "$AI_KEY_EXTERNAL" -eq 0 ]]; then
+      if [[ -e "$PREVIOUS/ai-provider.key" ]]; then rm -f -- "$AI_KEY"; mv -- "$PREVIOUS/ai-provider.key" "$AI_KEY"; elif [[ "$HAD_AI_KEY" -eq 0 ]]; then rm -f -- "$AI_KEY"; fi
     fi
     if [[ -e "$PREVIOUS/tenants" ]]; then rm -rf -- "$TENANT_DIR"; mv -- "$PREVIOUS/tenants" "$TENANT_DIR"; elif [[ "$HAD_TENANTS" -eq 0 ]]; then rm -rf -- "$TENANT_DIR"; fi
   fi
@@ -102,7 +118,7 @@ fi
 import os, re, shutil, sys, tarfile
 from pathlib import Path
 archive, destination = sys.argv[1], Path(sys.argv[2])
-allowed = re.compile(r"^(?:main\.sqlite3|registry\.sqlite3|tenant-token\.key|manifest\.json|tenants/(?:bot-)?[0-9]+\.sqlite3)$")
+allowed = re.compile(r"^(?:main\.sqlite3|registry\.sqlite3|tenant-token\.key|ai-provider\.key|manifest\.json|tenants/(?:bot-)?[0-9]+\.sqlite3)$")
 total = 0
 with tarfile.open(archive, "r:gz") as tf:
     for member in tf.getmembers():
@@ -127,7 +143,7 @@ if not (destination / "manifest.json").is_file(): raise SystemExit("Platform arc
 PYCODE
 # Every extracted file must match the SHA-256 recorded when the archive was created.
 "$PY" "$SCRIPT_DIR/verify_platform.py" manifest "$STAGE" || die "Platform archive failed manifest verification; nothing was changed."
-ZIKO_KEY_EXTERNAL="$TENANT_KEY_EXTERNAL" ZIKO_TENANT_KEY_FILE_RESOLVED="$TENANT_KEY" "$PY" - "$STAGE" <<'PYCODE'
+ZIKO_KEY_EXTERNAL="$TENANT_KEY_EXTERNAL" ZIKO_TENANT_KEY_FILE_RESOLVED="$TENANT_KEY" ZIKO_AI_KEY_EXTERNAL="$AI_KEY_EXTERNAL" ZIKO_AI_KEY_FILE_RESOLVED="$AI_KEY" "$PY" - "$STAGE" <<'PYCODE'
 import sqlite3, sys
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
@@ -172,6 +188,26 @@ if registry.exists():
             except (InvalidToken, UnicodeEncodeError): raise SystemExit("Tenant token cannot be decrypted with the archived key") from None
     finally: db.close()
 elif key_path.exists(): raise SystemExit("Archive contains a tenant key but no tenant registry")
+# AI provider key (app/ai_key.py): a separate, independent key from the tenant-token key
+# above. There is no "registry" to require it against -- ai_settings.encrypted_api_key may
+# or may not be set inside main.sqlite3 or any tenant database -- so this only validates
+# the key file's own format and the external/internal placement conflict; it does NOT
+# attempt to decrypt every bot's stored API key (that would need per-database Fernet
+# decryption across every extracted *.sqlite3 file, not implemented here; see
+# docs/AI_INTEGRATION_GUIDE.md "Known limitations").
+ai_external = os.environ.get("ZIKO_AI_KEY_EXTERNAL") == "1"
+ai_key_path = stage / "ai-provider.key"
+if ai_external:
+    if ai_key_path.exists():
+        raise SystemExit("Archive contains an AI provider key, but this server keeps that key "
+                         "outside the data directory. Move the key back first or restore it manually.")
+elif ai_key_path.exists():
+    try:
+        for line in ai_key_path.read_bytes().split():
+            if line:
+                Fernet(line)
+    except (ValueError, TypeError):
+        raise SystemExit("AI provider key in the archive is invalid") from None
 PYCODE
 if [[ "$YES" -eq 0 ]]; then
   if [[ "$TENANT_KEY_EXTERNAL" -eq 1 ]]; then
@@ -179,6 +215,9 @@ if [[ "$YES" -eq 0 ]]; then
     echo "The external token key ($TENANT_KEY) is kept unchanged."
   else
     echo "This replaces the main database and all child-bot registry/key/database files."
+  fi
+  if [[ "$AI_KEY_EXTERNAL" -eq 1 ]]; then
+    echo "The external AI provider key ($AI_KEY) is kept unchanged."
   fi
   read -r -p "Type RESTORE PLATFORM to continue: " answer </dev/tty
   [[ "$answer" == "RESTORE PLATFORM" ]] || die "Cancelled; live data unchanged."
@@ -201,6 +240,7 @@ PYCODE
 [[ -e "$DB" ]] && HAD_DB=1
 [[ -e "$REGISTRY_DB" ]] && HAD_REGISTRY=1
 [[ "$TENANT_KEY_EXTERNAL" -eq 0 && -e "$TENANT_KEY" ]] && HAD_KEY=1
+[[ "$AI_KEY_EXTERNAL" -eq 0 && -e "$AI_KEY" ]] && HAD_AI_KEY=1
 [[ -e "$TENANT_DIR" ]] && HAD_TENANTS=1
 SWAPPED=1
 [[ "$HAD_DB" -eq 0 ]] || mv -- "$DB" "$PREVIOUS/main.sqlite3"
@@ -208,10 +248,12 @@ rm -f -- "$DB-wal" "$DB-shm" "$DB-journal"
 [[ "$HAD_REGISTRY" -eq 0 ]] || mv -- "$REGISTRY_DB" "$PREVIOUS/registry.sqlite3"
 rm -f -- "$REGISTRY_DB-wal" "$REGISTRY_DB-shm" "$REGISTRY_DB-journal"
 [[ "$HAD_KEY" -eq 0 ]] || mv -- "$TENANT_KEY" "$PREVIOUS/tenant-token.key"
+[[ "$HAD_AI_KEY" -eq 0 ]] || mv -- "$AI_KEY" "$PREVIOUS/ai-provider.key"
 [[ "$HAD_TENANTS" -eq 0 ]] || mv -- "$TENANT_DIR" "$PREVIOUS/tenants"
 install -o "$APP_USER" -g "$APP_GROUP" -m 600 "$STAGE/main.sqlite3" "$DB"
 if [[ -f "$STAGE/registry.sqlite3" ]]; then install -o "$APP_USER" -g "$APP_GROUP" -m 600 "$STAGE/registry.sqlite3" "$REGISTRY_DB"; fi
 if [[ "$TENANT_KEY_EXTERNAL" -eq 0 && -f "$STAGE/tenant-token.key" ]]; then install -o "$APP_USER" -g "$APP_GROUP" -m 600 "$STAGE/tenant-token.key" "$TENANT_KEY"; fi
+if [[ "$AI_KEY_EXTERNAL" -eq 0 && -f "$STAGE/ai-provider.key" ]]; then install -o "$APP_USER" -g "$APP_GROUP" -m 600 "$STAGE/ai-provider.key" "$AI_KEY"; fi
 if [[ -d "$STAGE/tenants" ]]; then
   install -d -o "$APP_USER" -g "$APP_GROUP" -m 700 "$TENANT_DIR"
   while IFS= read -r -d '' file; do install -o "$APP_USER" -g "$APP_GROUP" -m 600 "$file" "$TENANT_DIR/$(basename "$file")"; done < <(find "$STAGE/tenants" -maxdepth 1 -type f -name '*.sqlite3' -print0)

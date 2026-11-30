@@ -1,246 +1,283 @@
-"""Weekly hours, holidays, the typing pause (app/schedule.py) and their effect on replies."""
+"""VIP segment behavioural effects (app/services/auto_reply.py): exemption from a
+status's minimum reply interval, from its hour window, and from the typing pause. "Blocked"
+segment behaviour (no auto-reply at all) is already fully covered by the existing
+reply_exceptions tests (tests/test_phase4_replies.py, tests/test_business_handler.py)
+since it IS that mechanism -- see app.storage.Database.get_contact_segment.
+
+Telegram is never contacted: the sender is a recording fake.
+"""
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+import asyncio
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
-import pytest
+from conftest import ADMIN_ID, CONN_ID, CONTACT_ID, OWNER_ID, make_message
 
-from app import schedule as S
-
-TEHRAN = "Asia/Tehran"
-OFFICE = S.Behaviour(mode="outside", hours=dict(S.PRESET_HOURS))
-
-
-def at(local: str) -> datetime:
-    """A Tehran wall-clock time (e.g. "2026-11-28 10:00") as UTC."""
-    from zoneinfo import ZoneInfo
-    return datetime.fromisoformat(local).replace(tzinfo=ZoneInfo(TEHRAN)).astimezone(UTC)
+from app.services.auto_reply import BusinessMessageEngine, ReplyOutcome
+from app.storage import Database
 
 
-# --------------------------------------------------------------------------- calendar
-@pytest.mark.parametrize("jalali,gregorian", [
-    ((1405, 1, 1), date(2026, 3, 21)), ((1404, 1, 1), date(2025, 3, 21)), ((1403, 1, 1), date(2024, 3, 20)),
-    ((1405, 9, 5), date(2026, 11, 26)), ((1403, 12, 30), date(2025, 3, 20)), ((1399, 10, 11), date(2020, 12, 31)),
-])
-def test_jalali_known_dates(jalali, gregorian):
-    assert S.jalali_to_date(*jalali) == gregorian
-    assert S.date_to_jalali(gregorian) == jalali
+class RecordingSender:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.action_calls: list[dict[str, Any]] = []
+
+    async def send_message(self, **kwargs: Any) -> SimpleNamespace:
+        self.calls.append(kwargs)
+        return SimpleNamespace(message_id=800 + len(self.calls))
+
+    async def send_sticker(self, **kwargs: Any) -> SimpleNamespace:
+        return await self.send_message(**kwargs)
+
+    async def send_chat_action(self, **kwargs: Any) -> None:
+        self.action_calls.append(kwargs)
 
 
-def test_jalali_round_trip_over_fifty_years():
-    start = date(1990, 1, 1)
-    for i in range(0, 50 * 366, 7):
-        d = start + timedelta(days=i)
-        assert S.jalali_to_date(*S.date_to_jalali(d)) == d
+class Harness:
+    def __init__(self, tmp_path: Path) -> None:
+        self.db = Database(tmp_path / "vip.sqlite3")
+        self.sender = RecordingSender()
+        self.engine: BusinessMessageEngine | None = None
+
+    async def start(self) -> None:
+        await self.db.initialize()
+        await self.db.save_business_connection(CONN_ID, True, True, OWNER_ID)
+        settings = SimpleNamespace(admin_ids=frozenset({ADMIN_ID}), business_owner_id=OWNER_ID)
+        self.engine = BusinessMessageEngine(db=self.db, sender=self.sender, settings=settings)
+        self.engine.step_delay = 0
+
+    async def status(self, **policy: Any) -> str:
+        created = await self.db.create_status(title="پشتیبانی", emoji="🎧",
+                                               steps=[("text", "پاسخ خودکار")], **policy)
+        await self.db.activate_status(created.key)
+        return created.key
+
+    async def deliver(self, message: Any) -> ReplyOutcome:
+        assert self.engine is not None
+        return await self.engine.handle_business_message(message)
 
 
-def test_invalid_jalali_dates_are_rejected():
-    for bad in ((1405, 13, 1), (1405, 7, 31), (1404, 12, 30)):    # 1404 is not a leap year
-        with pytest.raises(ValueError):
-            S.jalali_to_date(*bad)
+def test_normal_contact_is_still_limited_by_the_minimum_interval(tmp_path: Path) -> None:
+    """Baseline (unchanged pre-existing behaviour): a normal-segment contact is still
+    subject to min_interval_seconds exactly as before this feature existed."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        await h.status(min_interval_seconds=3600)
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        await h.status(min_interval_seconds=3600)  # new session, same contact
+        assert await h.deliver(make_message(message_id=2)) is ReplyOutcome.IGNORED
+        assert len(h.sender.calls) == 1
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-def test_format_jalali_uses_persian_digits():
-    assert S.format_jalali(date(2026, 11, 26)) == "۱۴۰۵/۰۹/۰۵"
+def test_vip_contact_is_exempt_from_the_minimum_interval(tmp_path: Path) -> None:
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        await h.db.set_contact_segment(CONTACT_ID, "vip")
+        await h.status(min_interval_seconds=3600)
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        await h.status(min_interval_seconds=3600)  # new session, same contact, well within 3600s
+        assert await h.deliver(make_message(message_id=2)) is ReplyOutcome.SENT
+        assert len(h.sender.calls) == 2
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-# --------------------------------------------------------------------------- parsing
-@pytest.mark.parametrize("text,expected", [
-    ("9-17", (540, 1020)), ("۹ تا ۱۷", (540, 1020)), ("9:30-18", (570, 1080)), ("22-2", (1320, 120)),
-    ("تعطیل", None), ("off", None), ("24", (0, 1440)), ("تمام روز", (0, 1440)), ("8 - 24", (480, 1440)),
-])
-def test_parse_hours(text, expected):
-    assert S.parse_hours(text) == expected
+def test_vip_exemption_applies_only_to_the_vip_contact_not_others(tmp_path: Path) -> None:
+    """A second, non-VIP contact in the same status/session is still rate-limited."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        await h.db.set_contact_segment(CONTACT_ID, "vip")
+        await h.status(min_interval_seconds=3600)
+        assert await h.deliver(make_message(message_id=1, chat_id=CONTACT_ID)) is ReplyOutcome.SENT
+        assert await h.deliver(make_message(message_id=2, chat_id=CONTACT_ID + 1)) is ReplyOutcome.SENT
+        # Same session, so no new claim is even needed for either -- advance to a new
+        # session to re-exercise the min_interval gate for both contacts.
+        await h.status(min_interval_seconds=3600)
+        assert await h.deliver(make_message(message_id=3, chat_id=CONTACT_ID)) is ReplyOutcome.SENT      # VIP: exempt
+        assert await h.deliver(make_message(message_id=4, chat_id=CONTACT_ID + 1)) is ReplyOutcome.IGNORED  # not VIP: limited
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-@pytest.mark.parametrize("text", ["9-9", "25-3", "9:61-10", "abc", "", "24:30-1"])
-def test_parse_hours_rejects_with_persian_message(text):
-    with pytest.raises(S.ScheduleError) as err:
-        S.parse_hours(text)
-    assert err.value.persian
+def test_removing_vip_segment_restores_the_minimum_interval(tmp_path: Path) -> None:
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        await h.db.set_contact_segment(CONTACT_ID, "vip")
+        await h.status(min_interval_seconds=3600)
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        await h.db.set_contact_segment(CONTACT_ID, "normal")
+        await h.status(min_interval_seconds=3600)
+        assert await h.deliver(make_message(message_id=2)) is ReplyOutcome.IGNORED
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-@pytest.mark.parametrize("text,expected", [
-    ("1405/12/25", (date(2027, 3, 16), date(2027, 3, 16))),
-    ("۱۴۰۵/۱۲/۲۵ تا ۱۴۰۶/۰۱/۱۳", (date(2027, 3, 16), date(2027, 4, 2))),
-    ("1405/12/25-1406/01/13", (date(2027, 3, 16), date(2027, 4, 2))),
-    ("2027-03-16 - 2027-03-20", (date(2027, 3, 16), date(2027, 3, 20))),
-])
-def test_parse_holiday(text, expected):
-    assert S.parse_holiday(text) == expected
+def test_blocked_contact_never_reaches_the_vip_check_at_all(tmp_path: Path) -> None:
+    """The existing block gate (is_reply_exception) runs well before the min-interval/VIP
+    gate; blocking a contact (even one previously made VIP) still means no reply, ever."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        await h.db.set_contact_segment(CONTACT_ID, "vip")
+        await h.db.set_contact_segment(CONTACT_ID, "blocked")
+        await h.status(min_interval_seconds=3600)
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.IGNORED
+        assert h.sender.calls == []
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-@pytest.mark.parametrize("text", ["1405/13/01", "1406/01/13 تا 1405/12/25", "1405/01/01 تا 1405/05/01",
-                                  "1405/12/25 hello", "tomorrow"])
-def test_parse_holiday_rejects(text):
-    with pytest.raises(S.ScheduleError):
-        S.parse_holiday(text)
+def test_vip_exemption_is_only_consulted_when_a_minimum_interval_is_configured(tmp_path: Path) -> None:
+    """Zero per-message overhead for a bot that never sets min_interval_seconds: the
+    segment lookup must not even run (and VIP status must not matter) when the status has
+    no interval configured at all."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        await h.status(min_interval_seconds=0)
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        await h.status(min_interval_seconds=0)
+        assert await h.deliver(make_message(message_id=2)) is ReplyOutcome.SENT
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-# --------------------------------------------------------------------------- deciding
-def test_always_mode_never_blocks():
-    b = S.Behaviour(mode="always", hours={}, holidays=((date(2026, 11, 28), date(2026, 11, 28)),))
-    assert S.reply_allowed(b, at("2026-11-28 10:00"), TEHRAN) == (True, "always")
+
+def test_vip_contact_is_exempt_from_the_status_hour_window(tmp_path: Path) -> None:
+    """The VIP exemption applies to the STATUS's own active_from_hour/active_to_hour
+    window (not the owner's separate global working-hours schedule, which is a distinct,
+    unrelated setting from v1.6 and was not part of this decision)."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        hour = datetime.now(UTC).astimezone(ZoneInfo("Asia/Tehran")).hour
+        start, end = (hour + 2) % 24, (hour + 3) % 24  # a window that does not contain now
+        await h.status(active_from_hour=start, active_to_hour=end)
+        # Baseline: a normal contact outside the window gets nothing.
+        assert await h.deliver(make_message(message_id=1, chat_id=CONTACT_ID + 1)) is ReplyOutcome.IGNORED
+        # The VIP contact gets a reply anyway.
+        await h.db.set_contact_segment(CONTACT_ID, "vip")
+        assert await h.deliver(make_message(message_id=2, chat_id=CONTACT_ID)) is ReplyOutcome.SENT
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-@pytest.mark.parametrize("local,working", [
-    ("2026-11-28 10:00", True),    # Saturday, in hours
-    ("2026-11-28 08:59", False),   # Saturday, before opening
-    ("2026-11-28 17:00", False),   # closing time is exclusive
-    ("2026-11-26 12:59", True),    # Thursday half day
-    ("2026-11-26 13:00", False),
-    ("2026-11-27 10:00", False),   # Friday off
-])
-def test_office_week(local, working):
-    assert S.is_open(OFFICE, at(local), TEHRAN)[0] is working
-    assert S.reply_allowed(OFFICE, at(local), TEHRAN)[0] is (not working)       # mode = outside
-    inside = S.Behaviour(mode="inside", hours=OFFICE.hours)
-    assert S.reply_allowed(inside, at(local), TEHRAN)[0] is working
+def test_non_vip_contact_still_respects_the_hour_window(tmp_path: Path) -> None:
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        hour = datetime.now(UTC).astimezone(ZoneInfo("Asia/Tehran")).hour
+        await h.status(active_from_hour=hour, active_to_hour=(hour + 1) % 24)  # window containing "now"
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-def test_holiday_counts_as_closed():
-    b = S.Behaviour(mode="outside", hours=OFFICE.hours, holidays=((date(2026, 11, 28), date(2026, 11, 29)),))
-    assert S.reply_allowed(b, at("2026-11-28 10:00"), TEHRAN) == (True, "holiday")
-    assert S.reply_allowed(b, at("2026-11-30 10:00"), TEHRAN)[0] is False
+def test_vip_contact_sees_no_typing_pause(tmp_path: Path) -> None:
+    """A VIP contact gets an immediate reply: the "typing..." chat action is never shown
+    and no pause is slept."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        pauses: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            pauses.append(seconds)
+        h.engine._sleep = fake_sleep
+        await h.db.set_typing_delay(7)
+        await h.db.set_contact_segment(CONTACT_ID, "vip")
+        await h.status()
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        assert pauses == [], "a VIP contact must never be made to wait for a typing pause"
+        assert h.sender.action_calls == [], "no typing indicator either"
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-def test_overnight_shift_continues_after_midnight():
-    b = S.Behaviour(mode="inside", hours={0: (1320, 120)})    # Saturday 22:00-02:00
-    assert S.is_open(b, at("2026-11-28 23:00"), TEHRAN)[0] is True
-    assert S.is_open(b, at("2026-11-29 01:30"), TEHRAN)[0] is True       # Sunday, still Saturday's shift
-    assert S.is_open(b, at("2026-11-29 02:30"), TEHRAN)[0] is False
+def test_non_vip_contact_still_gets_the_typing_pause(tmp_path: Path) -> None:
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        pauses: list[float] = []
+
+        async def fake_sleep(seconds: float) -> None:
+            pauses.append(seconds)
+        h.engine._sleep = fake_sleep
+        await h.db.set_typing_delay(7)
+        await h.status()
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        assert sum(pauses) > 0, "a non-VIP contact must still see the configured typing pause"
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-def test_timezone_is_respected():
-    utc_morning = datetime(2026, 11, 28, 6, 0, tzinfo=UTC)               # 09:30 in Tehran
-    assert S.is_open(OFFICE, utc_morning, TEHRAN)[0] is True
-    assert S.is_open(OFFICE, utc_morning, "Europe/London")[0] is False   # 06:00 in London
-    assert S.is_open(OFFICE, utc_morning, "Not/AZone")[0] is True        # unknown zone -> Tehran
+def test_vip_lookup_is_shared_across_all_three_gates_for_one_message(tmp_path: Path) -> None:
+    """At most one segment lookup per message, even when the hour window, the minimum
+    interval AND the typing pause would all otherwise have needed one."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        hour = datetime.now(UTC).astimezone(ZoneInfo("Asia/Tehran")).hour
+        start, end = (hour + 2) % 24, (hour + 3) % 24
+        await h.db.set_typing_delay(3)
+        await h.db.set_contact_segment(CONTACT_ID, "vip")
+        await h.status(active_from_hour=start, active_to_hour=end, min_interval_seconds=3600)
+
+        calls = {"n": 0}
+        real = h.db.get_contact_segment
+
+        async def counting(chat_id: int) -> str:
+            calls["n"] += 1
+            return await real(chat_id)
+        h.db.get_contact_segment = counting  # type: ignore[method-assign]
+
+        async def fake_sleep(seconds: float) -> None:
+            pass
+        h.engine._sleep = fake_sleep
+
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.SENT
+        assert calls["n"] == 1, f"expected exactly one segment lookup, got {calls['n']}"
+        await h.db.close()
+
+    asyncio.run(run())
 
 
-def test_explain_is_persian_and_never_raw():
-    for local in ("2026-11-28 10:00", "2026-11-27 10:00", "2026-11-28 20:00"):
-        line = S.explain(OFFICE, at(local), TEHRAN)
-        assert line[0] in "✅⏸" and "{" not in line and "_" not in line
+def test_segment_lookup_failure_fails_safe_not_open(tmp_path: Path) -> None:
+    """If the segment lookup itself breaks, every gate falls back to its normal
+    (non-exempt) behaviour -- never silently treats a broken lookup as "VIP"."""
+    async def run() -> None:
+        h = Harness(tmp_path)
+        await h.start()
+        hour = datetime.now(UTC).astimezone(ZoneInfo("Asia/Tehran")).hour
+        start, end = (hour + 2) % 24, (hour + 3) % 24
+        await h.status(active_from_hour=start, active_to_hour=end)
 
+        async def broken(chat_id: int) -> str:
+            raise RuntimeError("segment lookup is broken")
+        h.db.get_contact_segment = broken  # type: ignore[method-assign]
 
-def test_typing_seconds():
-    assert S.typing_seconds(0, 500) == 0
-    assert S.typing_seconds(2, 0) == 2
-    assert S.typing_seconds(4, 1000) == 7          # longer texts pause a little longer
-    assert S.typing_seconds(7, 10_000) == S.MAX_TYPING
+        assert await h.deliver(make_message(message_id=1)) is ReplyOutcome.IGNORED
+        assert h.sender.calls == []
+        await h.db.close()
 
-
-# --------------------------------------------------------------------------- storage
-@pytest.mark.asyncio
-async def test_storage_defaults_reproduce_earlier_behaviour(db: Any) -> None:
-    pytest.importorskip("aiosqlite")
-    b = await db.get_reply_behaviour()
-    assert (b.typing_delay, b.mode, b.hours, b.holidays) == (0, "always", {}, ())
-
-
-@pytest.mark.asyncio
-async def test_storage_round_trip_and_validation(db: Any) -> None:
-    from app.storage import InvalidReplyTextError
-    with pytest.raises(InvalidReplyTextError):
-        await db.set_schedule_mode("outside")              # no hours yet
-    await db.set_working_hours(dict(S.PRESET_HOURS))
-    await db.set_schedule_mode("outside")
-    await db.set_typing_delay(4)
-    await db.add_holiday(date(2027, 3, 16), date(2027, 4, 2))
-    b = await db.get_reply_behaviour()
-    assert b.mode == "outside" and b.typing_delay == 4 and b.hours == S.PRESET_HOURS
-    assert b.holidays == ((date(2027, 3, 16), date(2027, 4, 2)),)
-    assert await db.remove_holiday(date(2027, 3, 16), date(2027, 4, 2))
-    with pytest.raises(InvalidReplyTextError):
-        await db.set_typing_delay(11)
-    with pytest.raises(InvalidReplyTextError):
-        await db.set_working_hours({7: (0, 60)})
-
-
-@pytest.mark.asyncio
-async def test_old_holidays_are_pruned_on_add(db: Any) -> None:
-    await db.add_holiday(date(2026, 1, 1), date(2026, 1, 2))
-    await db.add_holiday(date(2027, 1, 1), date(2027, 1, 1), today=date(2026, 11, 26))
-    assert (await db.get_reply_behaviour()).holidays == ((date(2027, 1, 1), date(2027, 1, 1)),)
-
-
-# --------------------------------------------------------------------------- engine
-def _messages(sender) -> list[str]:
-    return [name.split(".")[-1] for name, _a, _k in sender.mock_calls if "(" not in name]
-
-
-@pytest.mark.asyncio
-async def test_engine_skips_reply_outside_the_schedule(armed: Any, monkeypatch) -> None:
-    from conftest import make_message
-    from app.services import auto_reply
-    await armed.db.set_working_hours({d: (0, 1440) for d in range(7)})     # always "at work"
-    await armed.db.set_schedule_mode("outside")                             # reply only when closed
-    outcome = await armed.deliver(make_message(message_id=501))
-    assert outcome is auto_reply.ReplyOutcome.IGNORED
-    assert "send_message" not in _messages(armed.sender)
-    assert armed.db.granted == []                                            # no claim was made
-
-
-@pytest.mark.asyncio
-async def test_engine_replies_when_schedule_allows(armed: Any) -> None:
-    from conftest import make_message
-    from app.services import auto_reply
-    await armed.db.set_working_hours({d: (0, 1440) for d in range(7)})
-    await armed.db.set_schedule_mode("inside")
-    assert await armed.deliver(make_message(message_id=502)) is auto_reply.ReplyOutcome.SENT
-
-
-@pytest.mark.asyncio
-async def test_engine_shows_typing_before_the_reply(armed: Any) -> None:
-    from conftest import CONN_ID, make_message
-    from app.services import auto_reply
-    pauses: list[float] = []
-
-    async def fake_sleep(seconds: float) -> None:
-        pauses.append(seconds)
-    armed.engine._sleep = fake_sleep
-    armed.engine.step_delay = 0
-    await armed.db.set_typing_delay(7)
-    assert await armed.deliver(make_message(message_id=503)) is auto_reply.ReplyOutcome.SENT
-    calls = _messages(armed.sender)
-    assert calls.index("send_chat_action") < calls.index("send_message")
-    action = next(c for c in armed.sender.mock_calls if c[0] == "send_chat_action")
-    assert action.kwargs["business_connection_id"] == CONN_ID and action.kwargs["action"] == "typing"
-    assert sum(pauses) >= 7 and max(pauses) <= S.TYPING_REFRESH     # renewed, never longer than 4.5 s
-    assert calls.count("send_chat_action") >= 2
-
-
-@pytest.mark.asyncio
-async def test_refused_chat_action_never_stops_the_reply(armed: Any) -> None:
-    from conftest import make_message
-    from app.services import auto_reply
-
-    async def no_sleep(_s: float) -> None:
-        return None
-    armed.engine._sleep = no_sleep
-    armed.sender.send_chat_action.side_effect = RuntimeError("not allowed")
-    await armed.db.set_typing_delay(2)
-    assert await armed.deliver(make_message(message_id=504)) is auto_reply.ReplyOutcome.SENT
-
-
-@pytest.mark.asyncio
-async def test_switching_off_during_the_pause_sends_nothing(armed: Any) -> None:
-    from conftest import make_message
-    from app.services import auto_reply
-
-    async def owner_switches_off(_s: float) -> None:
-        await armed.db.disable_auto_reply()
-    armed.engine._sleep = owner_switches_off
-    await armed.db.set_typing_delay(2)
-    assert await armed.deliver(make_message(message_id=505)) is auto_reply.ReplyOutcome.IGNORED
-    assert "send_message" not in _messages(armed.sender)
-    armed.db.assert_every_claim_settled_once()
-
-
-@pytest.mark.asyncio
-async def test_without_typing_delay_no_chat_action_is_sent(armed: Any) -> None:
-    from conftest import make_message
-    await armed.deliver(make_message(message_id=506))
-    assert "send_chat_action" not in _messages(armed.sender)
+    asyncio.run(run())

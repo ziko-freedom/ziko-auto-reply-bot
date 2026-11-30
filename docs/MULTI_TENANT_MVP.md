@@ -7,7 +7,10 @@
 - ZIKO retrieves the new bot token using `getManagedBotToken`, encrypts it with Fernet, and starts an isolated polling runtime. The customer never copies or sends the token in this flow.
 - Existing bots can still be connected through `/connect_bot`; ZIKO validates the submitted token with `getMe` before encrypting it.
 - Each child bot gets its own SQLite database and admin allow-list.
-- Child bots reuse the existing rule/status-based Telegram Business auto-reply engine. No external AI API is required.
+- Child bots reuse the existing rule/status-based Telegram Business auto-reply engine. No
+  external AI API is required for this; each child bot may independently opt in to the
+  optional AI reply engine instead (v1.7, see docs/AI_INTEGRATION_GUIDE.md) if its owner
+  configures it, but nothing here depends on it and it stays off by default.
 - The platform owner can list bots with `/tenants` and enable/disable a specific bot using `/tenant_enable BOT_ID` and `/tenant_disable BOT_ID`.
 - Bot Management Mode must be enabled for the master bot. The `getMe` response should report `can_manage_bots: true`.
 
