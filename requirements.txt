@@ -3,6 +3,6 @@ aiosqlite==0.22.1
 # Already a transitive dependency of aiogram; pinned explicitly because app/ai/providers.py
 # now imports and uses it directly for the optional AI reply engine (HTTPS calls only).
 aiohttp>=3.9,<4
-rich>=13.7,<15
+rich>=13.7,<16
 cryptography>=46.0.7,<51
 psutil>=6.1,<8
