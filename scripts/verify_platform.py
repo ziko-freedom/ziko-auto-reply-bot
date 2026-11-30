@@ -58,6 +58,13 @@ def verify_manifest(directory: Path) -> list[str]:
         problems.append("malformed tenant_key entry in manifest")
     if tenant_key is not None and (directory / "tenant-token.key").exists():
         problems.append("archive claims an external key but also contains tenant-token.key")
+    ai_key = manifest.get("ai_key")
+    if ai_key is not None and (not isinstance(ai_key, dict)
+                               or ai_key.get("location") != "external"
+                               or not re.fullmatch(r"[0-9a-f]{64}", str(ai_key.get("sha256", "")))):
+        problems.append("malformed ai_key entry in manifest")
+    if ai_key is not None and (directory / "ai-provider.key").exists():
+        problems.append("archive claims an external AI key but also contains ai-provider.key")
     if manifest.get("format") != MANIFEST_FORMAT:
         problems.append(f"unsupported manifest format: {manifest.get('format')!r}")
     listed = manifest.get("files")

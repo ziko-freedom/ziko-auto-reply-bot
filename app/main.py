@@ -10,6 +10,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeChat, InlineKeyboardButton
 
 from app.config import load_settings
+from app.ai.engine import AIReplyEngine
 from app.handlers.admin import create_admin_router
 from app.handlers.business import create_business_router
 from app.handlers.tenants import CREATE_CB, create_tenant_router
@@ -38,6 +39,11 @@ async def run() -> None:
     status_task: asyncio.Task[None] | None = None
     alert_task: asyncio.Task[None] | None = None
     cache_task: asyncio.Task[None] | None = None
+    business_engine: object | None = None
+    # Optional AI reply engine (see app/ai/engine.py). Always constructed (cheap: no key
+    # is generated or read until a bot actually enables AI and a message needs it); the
+    # per-bot enabled/disabled switch lives in the database, set from the admin panel.
+    ai_engine = AIReplyEngine(data_dir=settings.database_path.parent)
     alerts: AlertSink | None = None
     if log_config.alerts_enabled:
         alerts = AlertSink(
@@ -94,8 +100,21 @@ async def run() -> None:
         ))
         dp.include_router(create_admin_router(db, settings, extra_menu_rows=[
             [InlineKeyboardButton(text="✨ ساخت ربات زیرمجموعه", callback_data=CREATE_CB)],
-        ]))
-        dp.include_router(create_business_router(db, settings))
+        ], ai_engine=ai_engine))
+        # Rate-limit auto-retry is OFF by default; ZIKO_RATE_LIMIT_AUTO_RETRY=1 turns it on
+        # (bounded, opt-in automatic recovery from a Telegram TelegramRetryAfter; see
+        # app/services/auto_reply.py BusinessMessageEngine docstring).
+        rate_limit_auto_retry = os.environ.get("ZIKO_RATE_LIMIT_AUTO_RETRY", "0").strip() == "1"
+        rate_limit_max_wait = int(os.environ.get("ZIKO_RATE_LIMIT_MAX_RETRY_SECONDS", "30") or 30)
+        if not 1 <= rate_limit_max_wait <= 300:
+            raise ValueError("ZIKO_RATE_LIMIT_MAX_RETRY_SECONDS must be between 1 and 300")
+        business_router = create_business_router(
+            db, settings, auto_retry_rate_limit=rate_limit_auto_retry,
+            max_retry_after_seconds=rate_limit_max_wait,
+            ai_engine=ai_engine,
+        )
+        business_engine = business_router.engine
+        dp.include_router(business_router)
         status_task = asyncio.create_task(
             status_writer(settings.database_path.parent / "run" / STATUS_FILE),
             name="ziko-telegram-status",
@@ -147,6 +166,8 @@ async def run() -> None:
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+        if business_engine is not None:
+            await business_engine.aclose()
         await manager.close()
         if alerts is not None:
             await alerts.drain()

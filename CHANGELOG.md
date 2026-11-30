@@ -1,3 +1,237 @@
+## [1.9.3] - 2026-11-30
+### Changed
+- **Confirmed on a real server: the v1.9.2 fixes hold.** A second full `pytest` run
+  (same Python 3.12.3 / aiogram 3.34 / aiosqlite environment) reported
+  **900 passed, 1 skipped, 0 failed** -- the first fully green run of this session's
+  cumulative changes (v1.6.2 through v1.9.2: rate-limit auto-retry, the AI reply engine,
+  the AI key backup/restore fix, basic CRM, and contact segments). The 1 skip is
+  `tests/test_updates.py:442`, pre-existing and unrelated (a root-ownership check that
+  does not apply when the whole suite is run as root; it is itself covered by a separate
+  root-specific test).
+- Cleaned up 3 harmless `PytestWarning`s surfaced by that run: `tests/test_ai_providers.py`
+  applied a module-wide `pytestmark = pytest.mark.asyncio` that also matched its 3 purely
+  synchronous tests (`test_heuristic_confidence`, `test_get_provider_resolves_all_three`,
+  `test_get_provider_rejects_unknown_name`), which pytest-asyncio correctly flagged as
+  unnecessary. Replaced with `@pytest.mark.asyncio` on each of the file's 9 actually-async
+  tests individually; no test logic changed, no behaviour changed, purely a warning-free
+  test file. `ruff check` and `pip-audit` were not re-run against this version in this
+  environment; include them in the next server verification pass.
+
+## [1.9.2] - 2026-11-30
+### Fixed
+- **Real bug, found by the FIRST actual pytest run of this session on a real server
+  (Python 3.12, aiogram 3.34, aiosqlite installed): `get_contact`/`list_contacts`/
+  `get_contact_segment` silently lost every pre-existing contact's label and note on a
+  database created before the `segment` column existed (v1.8.0).** The read path caught
+  `OperationalError: no such column: segment` and treated it as "no rows", when it should
+  have upgraded the table in place (the same `ALTER TABLE` the write path already ran)
+  and then actually read the data. A v1.8.0 → v1.9.x upgrade could make every existing
+  contact's notes invisible through the panel until an unrelated write happened to touch
+  that contact first. Fixed with a shared `Database._fetch_contacts` helper used by all
+  three read methods: on `no such column`, upgrade once and retry; on `no such table`
+  (nothing has ever been created), correctly return no rows without attempting an upgrade.
+  Regression test: `tests/test_contacts_storage.py::
+  test_contacts_table_upgrades_in_place_when_segment_column_is_missing` (previously
+  failing for the right reason; now passes against the fix).
+### Changed
+- Two test-only corrections surfaced by the same real pytest run, with no production code
+  implicated:
+  - `tests/test_ai_panel.py` and `tests/test_contacts_panel.py`'s shared `texts()` helper
+    only captured `SendMessage`/`EditMessageText` calls; every admin-panel refusal in
+    this codebase is shown as a callback alert (`AnswerCallbackQuery`, via
+    `deps.answer(..., show_alert=True)`), which the helper never looked at. Four tests
+    failed purely because of this test-only blind spot, not a behaviour problem. Fixed
+    by adding `"AnswerCallbackQuery"` to the filter, matching the convention already used
+    by `tests/test_library_callbacks.py::_answers`.
+  - `tests/test_contacts_storage.py::
+    test_blocking_a_contact_with_no_contacts_row_creates_none` asserted
+    `get_contact(...)` returns `None` for a legacy-blocked contact with no row -- directly
+    contradicting the (correct, deliberately designed, and separately tested)
+    `test_get_contact_reports_segment_for_a_blocked_contact_with_no_row` a few lines below
+    it. Corrected to assert what the test's own name and docstring actually describe: no
+    **row** is created in the `contacts` table, while `get_contact` still returns a
+    synthesized `ContactInfo` (this was verified against the real design with a plain-
+    `sqlite3` reproduction before v1.9.0 shipped; the test assertion itself was simply
+    backwards).
+### Verification
+- This is the first release in this session actually run against a real `pytest`
+  (Python 3.12.3, pytest 9.2.0, `aiogram`/`aiosqlite` genuinely installed) rather than
+  only `py_compile` and standalone logic reproductions. First full run: 6 failed out of
+  901 collected (894 passed, 1 skipped, 22 subtests passed); all 6 diagnosed above --
+  1 real production bug, 1 contradictory test assertion, 4 instances of the same
+  test-helper blind spot. All fixes applied here must be re-run to confirm a fully green
+  suite; that result is not yet in hand as of this entry.
+
+## [1.9.1] - 2026-11-30
+### Added
+- **The two remaining VIP exemptions.** v1.9.0 shipped only the minimum-reply-interval
+  exemption; this adds the other two options from the original decision:
+  - A VIP contact is now also exempt from a **status's own hour window**
+    (`active_from_hour`/`active_to_hour`) -- they get a reply even when the status is
+    configured to answer only during/outside certain hours. (This is the per-status
+    window, not the owner's separate global working-hours schedule from v1.6 -- VIP does
+    NOT bypass that one; see `docs/BASIC_CRM.md` "Segments".)
+  - A VIP contact now sees **no typing pause**: an immediate reply, with no
+    "در حال نوشتن…" indicator, even when the owner configured one.
+  - The segment lookup (`get_contact_segment`) was refactored into a single lazy, cached
+    closure shared across all three gates (hour window, minimum interval, typing pause):
+    it runs at most ONCE per message, only the first time one of the three would
+    otherwise have refused or delayed the reply. A bot using none of those three settings
+    -- or whose contact never actually triggers one -- pays zero extra database queries.
+    A failed lookup fails safe: every gate falls back to fully enforced, never to "assume
+    VIP".
+  - Tests: `tests/test_contact_segment_behavior.py` gained 6 new cases covering the hour
+    window exemption (and its non-VIP baseline), the typing-pause exemption (and its
+    non-VIP baseline), the single-shared-lookup guarantee (verified by call-counting), and
+    the fail-safe behaviour when the lookup itself breaks. The exact control-flow shape
+    (lazy caching across three call sites, fail-safe on exception) was reproduced and
+    genuinely executed against plain Python in the environment this was built in before
+    being committed, in addition to the pure `_hour_allowed` boundary cases.
+
+## [1.9.0] - 2026-11-30
+### Added
+- **Contact segments: VIP / normal / blocked, with one deliberate behavioural effect.**
+  Extends the v1.8.0 basic CRM panel ("👥 یادداشت مخاطبین") with a tri-state segment per
+  contact:
+  - **مسدود (blocked)** -- NOT a new mechanism. Unified with the pre-existing
+    "🚫 استثناهای پاسخ" gate (`reply_exceptions` table / `add_reply_exception`): choosing
+    "blocked" from either panel drives the same single table, so there is exactly one
+    place that remembers a blocked contact. `add_reply_exception` itself now also resets
+    any stored "vip" flag to "normal" (closing a cross-panel consistency gap found and
+    fixed before release: blocking/unblocking a VIP contact through the OLDER exceptions
+    panel, bypassing the new segment control, could otherwise silently resurrect their
+    VIP status once unblocked -- see `tests/test_contacts_storage.py::
+    test_legacy_block_unblock_cycle_never_resurrects_a_stale_vip_flag`).
+  - **⭐ VIP** -- the one new behavioural effect: exempt from a status's minimum reply
+    interval (`min_interval_seconds`) in `app/services/auto_reply.py`. Every message gets
+    a fresh reply regardless of how recently the contact was last answered. The segment
+    lookup only runs when a status actually configures `min_interval_seconds`, so a bot
+    that never uses that setting pays zero extra cost per message.
+  - **عادی (normal, default)** -- no behavioural change from pre-segment releases.
+  - New `contacts.segment` column, added in place (`ALTER TABLE ... ADD COLUMN`) the first
+    time any contacts method runs on a pre-1.9 database; existing labels/notes are
+    preserved. `ContactInfo.segment` (new field), `Database.get_contact_segment` /
+    `set_contact_segment` (the single unified API), new admin-panel segment buttons
+    (`app/handlers/contacts_panel.py`, `app/keyboards/admin.py`).
+  - Labels and notes themselves still have NO behavioural effect -- only the segment does.
+    See `docs/BASIC_CRM.md` "Segments" and `SECURITY.md` section 3b (threats T22a, T23a).
+  - Tests: `tests/test_contact_segment_behavior.py` (the VIP exemption and its
+    boundaries), plus new cases appended to `tests/test_contacts_storage.py`. The core
+    unification logic (block/VIP/normal transitions, the legacy-panel regression above,
+    the `get_contact`/`list_contacts` merge for a legacy-blocked contact with no row) was
+    reimplemented with plain stdlib `sqlite3` and genuinely executed in this environment
+    (no `aiosqlite` available); the full test files were written and syntax-checked but
+    not run end to end -- see `docs/BASIC_CRM.md` "Verification status".
+
+## [1.8.0] - 2026-11-30
+### Added
+- **Basic CRM: owner-authored contact notes and labels.** New admin panel, "👥 یادداشت
+  مخاطبین" (under "🧰 امکانات پیشرفته"): a short label (<=32 chars) and a free-text note
+  (<=500 chars) per contact, keyed by the same numeric Telegram chat ID the owner already
+  uses for "🚫 استثناهای پاسخ". Deliberately scoped to pure reference data:
+  - Every value is typed in by the owner through the admin panel; nothing is ever read
+    from, or derived from, a contact's own messages (see `SECURITY.md` section 3b, new
+    threats T21-T24).
+  - Does **not** change auto-reply behaviour -- the business message engine
+    (`app/services/auto_reply.py`) never reads the new `contacts` table. A chosen-later
+    feature to let a label change behaviour (e.g. a VIP segment skipping the minimum
+    reply interval) would be a separate, explicitly-decided change, not implied by this
+    one; sentiment analysis of customer messages was considered and deliberately NOT
+    built in this release because it would require a privacy decision (store a label
+    derived from message content, or not) that was not asked for here.
+  - New additive table `contacts` (`app/storage.py`), created on demand like
+    `ai_settings`/`reply_behaviour` -- no schema-version bump, so a rollback to an earlier
+    release is unaffected. Setting only the label or only the note never erases the other.
+    Re-adding an already-known contact never wipes what was already recorded about them.
+  - New module `app/handlers/contacts_panel.py`; new keyboards in `app/keyboards/admin.py`
+    (`contacts_keyboard`, `contact_view_keyboard`); new `ContactInfo` dataclass in
+    `app/models.py`.
+  - See `docs/BASIC_CRM.md` for the full panel flow and verification status
+    (`tests/test_contacts_storage.py`, `tests/test_contacts_panel.py` -- written and
+    syntax-checked; the pure validation logic was executed directly in this environment,
+    but the full suites need `aiosqlite`/`aiogram`, not installed here; run them before
+    relying on this feature).
+
+## [1.7.1] - 2026-11-30
+### Fixed
+- **AI provider key now backed up and restored correctly.** v1.7.0 shipped the AI reply
+  engine's encryption key (`ai-provider.key`) without updating `scripts/backup.sh` /
+  `scripts/restore-platform.sh`, unlike the equivalent, already-handled `tenant-token.key`.
+  Both scripts now treat `ai-provider.key` the same way: included inside the encrypted
+  platform archive when kept locally (the default); excluded (fingerprint-only in the
+  manifest) when `ZIKO_AI_KEY_FILE` points outside the data directory, exactly like
+  `ZIKO_TENANT_KEY_FILE` already does. `scripts/verify_platform.py::verify_manifest` gained
+  the matching `ai_key` manifest-entry validation (malformed entry, and an external-key
+  claim that conflicts with a locally-present file), with new regression tests in
+  `tests/test_platform_manifest.py` that were genuinely executed against the real function
+  in this environment (pure Python, no aiogram/aiosqlite needed) -- all 8 tests in that
+  file, the 4 pre-existing ones and 4 new ones, pass.
+- Restore additionally validates that an extracted `ai-provider.key` parses as one or more
+  valid Fernet keys before anything is swapped in; it does not (and is not claimed to)
+  decrypt every bot's stored AI provider API key during restore -- see
+  `docs/AI_INTEGRATION_GUIDE.md` "Known limitations" for why that further step was left out.
+
+## [1.7.0] - 2026-11-30
+### Added
+- **Optional AI reply engine (opt-in, off by default).** Each bot (master and every child
+  bot independently) can now answer Business messages using Anthropic Claude, OpenAI, or
+  Google Gemini instead of (or in addition to, as a fallback target) its rule-based status
+  reply. Configured from a new admin panel, "🤖 هوش مصنوعی": enable/disable, provider
+  selection, API key (encrypted at rest, never echoed back), a confidence-threshold preset,
+  a free-text system prompt, and a live "test connection" button.
+  - New modules: `app/ai_key.py` (dedicated Fernet key, same rotation-safe pattern as
+    child-bot tokens), `app/ai/providers.py` (Anthropic/OpenAI/Gemini HTTP clients behind
+    one interface, one retry only on a transient failure, never on a 4xx),
+    `app/ai/engine.py` (orchestration: settings -> decrypt -> provider -> confidence gate
+    -> usage accounting, with every failure mode falling back to `None`, meaning "use the
+    existing rule-based reply, unchanged"), `app/handlers/ai_panel.py` (admin UI).
+  - New storage: `ai_settings` / `ai_usage` tables, additive like the schedule/brand tables
+    (no schema version bump; a rollback to an earlier release simply never reads them).
+    Aggregate usage counters only (calls, tokens, failures) -- no per-message record, no
+    message content, ever.
+  - **Privacy:** enabling this is the first time ZIKO sends message content outside the
+    local machine (to the chosen provider, over HTTPS). The existing guarantee -- no
+    message body is ever written to the database or logged -- is unchanged and newly
+    regression-tested for this path (`tests/test_ai_privacy.py`). There is no conversation
+    memory: each call sees only the current message. See `docs/AI_INTEGRATION_GUIDE.md`
+    and `SECURITY.md` section 3a (new threats T15-T20) for the full privacy/security
+    accounting, including why the "confidence threshold" is a heuristic (none of the three
+    providers return a real confidence score) and not a safety filter.
+  - Interacts with the v1.6.2 rate-limit auto-retry deliberately: a scheduled retry never
+    calls the AI provider a second time for the same message (falls back to the rule-based
+    reply instead), so the two opt-in features can never silently double the AI cost.
+  - New dependency: `aiohttp` (already a transitive dependency of aiogram; now imported
+    directly and pinned explicitly in `requirements.txt` / `pyproject.toml`).
+  - See `docs/AI_INTEGRATION_GUIDE.md` for the verification status of this feature --
+    substantial real verification was possible for the provider/engine/key-encryption
+    logic (mocked HTTP, no live network), but the admin panel and storage layer tests
+    require `aiogram`/`aiosqlite`, not available in the environment this was built in.
+
+## [1.6.2] - 2026-11-30
+### Added
+- **Opt-in bounded automatic retry after a Telegram rate limit.** A `TelegramRetryAfter`
+  is still recorded `REJECTED` immediately (the claim is never held while sleeping, per
+  `MODULE1_CONTRACT.md` §6.4) -- this is unchanged and stays the default. New: set
+  `ZIKO_RATE_LIMIT_AUTO_RETRY=1` to additionally schedule ONE automatic retry after
+  Telegram's own cooldown (`retry_after`, capped by `ZIKO_RATE_LIMIT_MAX_RETRY_SECONDS`,
+  default 30s), so a contact does not have to send a second message to be answered. The
+  retry is a brand-new `claim_reply` reservation, so every existing safety gate (live
+  session, enabled connection, expired lease, at-most-once) applies to it unchanged; it is
+  never attempted after a partial send, and at most one retry is scheduled per reservation
+  (no retry storms). Every pending retry is cancelled on shutdown
+  (`BusinessMessageEngine.aclose()`, called from `app/main.py` and `app/tenant_bots.py`).
+  Off by default: existing deployments and the full pre-existing test suite are
+  unaffected. See `tests/test_rate_limit_retry.py` and `SECURITY.md` T13.
+
+## [1.6.1] - 2026-11-28
+### Fixed
+- **Typing pause skipped, reply sent instantly.** The schedule/typing settings were read
+  inside a write transaction (`BEGIN IMMEDIATE` + DDL) on every incoming message. When the
+  database was busy the read failed and the engine silently fell back to "no pause".
+  It is now a plain read (tables are created only if missing), retried once on failure.
+- Failures are now visible in the logs: `Reply behaviour typing_delay=…` on every reply,
+  and refused chat actions / unavailable schedule are logged as warnings (were debug).
+
 ## [1.6.0] - 2026-11-26
 
 ### Added

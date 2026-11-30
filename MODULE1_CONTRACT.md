@@ -276,8 +276,14 @@ At-most-once has priority: when in doubt, report `UNCERTAIN`.
   to treat as `REJECTED`, but classifying it `UNCERTAIN` is always allowed.
 * On `retry_after`, do **not** sleep while holding the claim; complete as `REJECTED` and let a
   later message retry.
+* v1.6.2, Module 4 only (`app/services/auto_reply.py`), opt-in and off by default: after
+  completing as `REJECTED` exactly as above, the engine may additionally schedule ONE bounded
+  automatic retry that calls `claim_reply` again after Telegram's own cooldown. This is a new
+  caller of the unchanged Module 1 API, not a change to it: the claim is still never held while
+  sleeping, and the retry gets no special treatment -- it is refused by every gate a
+  message-triggered retry would be refused by (stale session, disabled connection, expired lease).
 
-### 6.5 Handling of later messages after an uncertain outcome
+### 6.5 Handling of later messages after an uncert
 Their inbound events are still deduplicated (`claim_inbound_event` returns `True`), but
 `claim_reply` returns `None`, so the contact gets no further auto-reply in that session. This
 is deliberate: the first reply may already have reached them. The contact is answered again

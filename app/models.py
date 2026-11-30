@@ -82,6 +82,55 @@ class BusinessConnectionState:
     owner_user_id: int
 
 
+@dataclass(frozen=True, slots=True)
+class AISettings:
+    """Optional AI reply engine configuration (one row per bot). Off by default.
+
+    ``encrypted_api_key`` is opaque ciphertext (see app/ai_key.py) -- the storage layer
+    never sees or needs the plaintext key. ``confidence_threshold`` gates a HEURISTIC
+    confidence score (see app/ai/providers.py); it is not a provider-reported probability.
+    """
+
+    enabled: bool = False
+    provider: str = "anthropic"  # "anthropic" | "openai" | "gemini"
+    model: str = ""
+    encrypted_api_key: str | None = None
+    confidence_threshold: float = 0.6
+    system_prompt: str = ""
+    max_tokens: int = 300
+    timeout_seconds: int = 8
+
+
+@dataclass(frozen=True, slots=True)
+class AIUsage:
+    """Aggregate AI usage counters. Never includes message content or per-message detail."""
+
+    total_calls: int = 0
+    total_tokens: int = 0
+    total_failures: int = 0
+    last_called_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ContactInfo:
+    """Owner-authored notes about one contact (basic CRM). ``chat_id`` is the only field
+    ever derived from Telegram; ``label`` and ``note`` are written by the business owner
+    through the admin panel and are NEVER populated from the contact's own messages --
+    see app/handlers/contacts_panel.py and SECURITY.md section 3b.
+
+    ``segment`` (v1.9): "normal" (default) | "vip" | "blocked". "blocked" is read from the
+    existing reply_exceptions mechanism (single source of truth, no second blocking table
+    -- see app.storage.Database.get_contact_segment); "vip" exempts the contact from a
+    status's minimum reply interval (app/services/auto_reply.py).
+    """
+
+    chat_id: int
+    label: str = ""
+    note: str = ""
+    updated_at: str = ""
+    segment: str = "normal"
+
+
 # Initial statuses seeded on first start. Existing rows (and any text the owner
 # has edited since) are never overwritten by seeding.
 DEFAULT_STATUSES: tuple[Status, ...] = (

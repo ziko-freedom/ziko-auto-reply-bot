@@ -199,12 +199,21 @@ def create_admin_router(
     db: Database, settings: Settings, *, log_path: Path | None = None,
     extra_menu_rows: Sequence[list[InlineKeyboardButton]] = (),
     onboarding: bool = False,
+    ai_engine: Any = None,
 ) -> Router:
     """Build the admin router. Requires an FSM storage on the Dispatcher."""
     router = Router(name="admin")
     admin_filter = AdminFilter(settings.admin_ids)
     router.message.filter(admin_filter)
     router.callback_query.filter(admin_filter)
+    if ai_engine is not None:
+        # Same raw-action-string convention as the other panel buttons ("sch", "stk", ...);
+        # only shown when an AI engine was actually constructed for this bot (app/main.py /
+        # app/tenant_bots.py), so the button can never point at an unregistered handler.
+        extra_menu_rows = [
+            *extra_menu_rows,
+            [InlineKeyboardButton(text="🤖 هوش مصنوعی", callback_data=AdminCB(action="ai").pack())],
+        ]
 
     # Serializes check-then-act state transitions triggered from this interface.
     transition_lock = asyncio.Lock()
@@ -633,6 +642,24 @@ def create_admin_router(
             await show_menu_in_callback(callback)
 
     register_rotation_handlers(router, _RotationDeps())
+
+    # Basic CRM: owner-authored contact notes/labels. Same AdminFilter; must precede the
+    # fallbacks. Always registered (unlike the AI panel): it needs no external engine.
+    from app.handlers.contacts_panel import register_contacts_handlers
+    register_contacts_handlers(router, PanelDeps(
+        db=db, edit=edit_callback_message, answer=_safe_callback_answer, log_action=log_action,
+    ))
+
+    # Optional AI reply engine. Same AdminFilter; must precede the fallbacks.
+    # ai_engine is None only if the caller opted out entirely (no construction cost at all
+    # in that case: the panel button is simply not wired to anything live, see ai_panel.py).
+    if ai_engine is not None:
+        from app.handlers.ai_panel import register_ai_handlers
+
+        register_ai_handlers(router, PanelDeps(
+            db=db, edit=edit_callback_message, answer=_safe_callback_answer,
+            log_action=log_action,
+        ), ai_engine=ai_engine)
 
     # ------------------------------- fallbacks ----------------------------- #
     # Registered last so specific handlers (including FSM ones) win.

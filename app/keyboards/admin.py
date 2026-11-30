@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -48,6 +48,14 @@ class Action:
     EXC = "exc"
     EXC_ADD = "excadd"
     EXC_DEL = "excdel"
+    # Basic CRM: owner-authored contact notes/labels (see app/handlers/contacts_panel.py)
+    CRM = "crm"
+    CRM_ADD = "crmadd"
+    CRM_VIEW = "crmview"
+    CRM_LABEL = "crmlbl"
+    CRM_NOTE = "crmnote"
+    CRM_DEL = "crmdel"
+    CRM_SEGMENT = "crmseg"
     # Owner-UX additions: diagnosis, connection guide.
     DIAG = "diag"
     GUIDE = "guide"
@@ -202,6 +210,7 @@ def panel_menu_keyboard() -> InlineKeyboardMarkup:
             [_btn("➕ افزودن وضعیت", Action.ST_NEW)],
             [_btn("👤 تنظیمات مالک", Action.OWNER)],
             [_btn("🚫 استثناهای پاسخ", Action.EXC)],
+            [_btn("👥 یادداشت مخاطبین", Action.CRM)],
             [_btn("🔙 بازگشت", Action.MENU)],
         ]
     )
@@ -288,3 +297,38 @@ def exceptions_keyboard(chat_ids: Sequence[int]) -> InlineKeyboardMarkup:
     rows.append([_btn("➕ افزودن شناسه", Action.EXC_ADD)])
     rows.append([_btn("🔙 بازگشت", Action.PANEL)])
     return _markup(rows)
+
+
+_SEGMENT_LABELS: dict[str, str] = {"normal": "👤 عادی", "vip": "⭐ VIP", "blocked": "🚫 مسدود"}
+
+
+def _segment_badge(segment: str) -> str:
+    return {"vip": " ⭐", "blocked": " 🚫"}.get(segment, "")
+
+
+def contacts_keyboard(contacts: Sequence[Any]) -> InlineKeyboardMarkup:
+    """``contacts``: list of ContactInfo-like objects with .chat_id, .label, .segment."""
+    rows = [
+        [_btn(f"👤 {c.label or c.chat_id}{_segment_badge(c.segment)}", Action.CRM_VIEW, str(c.chat_id))]
+        for c in contacts
+    ]
+    rows.append([_btn("➕ افزودن مخاطب", Action.CRM_ADD)])
+    rows.append([_btn("🔙 بازگشت", Action.PANEL)])
+    return _markup(rows)
+
+
+def contact_view_keyboard(contact: Any) -> InlineKeyboardMarkup:
+    """``contact``: a ContactInfo-like object with .chat_id and .segment."""
+    key = str(contact.chat_id)
+    segment_row = [
+        _btn(("✅ " if contact.segment == code else "") + label, Action.CRM_SEGMENT, f"{key}|{code}")
+        for code, label in _SEGMENT_LABELS.items()
+    ]
+    return _markup(
+        [
+            segment_row,
+            [_btn("✏️ برچسب", Action.CRM_LABEL, key), _btn("📝 یادداشت", Action.CRM_NOTE, key)],
+            [_btn("🗑 حذف مخاطب", Action.CRM_DEL, key)],
+            [_btn("🔙 بازگشت", Action.CRM)],
+        ]
+    )

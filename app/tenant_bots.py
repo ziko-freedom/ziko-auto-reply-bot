@@ -17,6 +17,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BufferedInputFile, InputProfilePhotoStatic
 
 from app import daily_report
+from app.ai.engine import AIReplyEngine
 from app.bot_lifecycle import (
     BotStatus, PollingWatchdog, State, TokenMismatch, WatchdogTripped, classify,
 )
@@ -94,6 +95,19 @@ class TenantBotManager:
         if configured_limit < 1:
             raise ValueError("ZIKO_TENANT_MAX_CONCURRENT_POLLERS must be a positive integer.")
         self.max_concurrent_pollers = configured_limit
+        # Rate-limit auto-retry, same opt-in flags as the master bot (app/main.py); applies
+        # to every child bot. Off by default so existing deployments are unaffected.
+        self._rate_limit_auto_retry = os.environ.get("ZIKO_RATE_LIMIT_AUTO_RETRY", "0").strip() == "1"
+        rate_limit_max_wait = int(os.environ.get("ZIKO_RATE_LIMIT_MAX_RETRY_SECONDS", "30") or 30)
+        if not 1 <= rate_limit_max_wait <= 300:
+            raise ValueError("ZIKO_RATE_LIMIT_MAX_RETRY_SECONDS must be between 1 and 300")
+        self._rate_limit_max_wait = rate_limit_max_wait
+        # One shared AI provider encryption key for the whole installation (master bot +
+        # every child bot), matching how a single tenant-token.key already encrypts every
+        # child bot's Telegram token (see app/tenant_registry.py). Each bot still keeps its
+        # own AI settings and its own encrypted API key in its own database -- only the
+        # encryption key itself is shared, which is what makes key rotation tractable.
+        self._ai_engine = AIReplyEngine(data_dir=settings.database_path.parent)
         self._poller_slots = asyncio.Semaphore(configured_limit)
         self._tasks: dict[int, asyncio.Task[None]] = {}  # keyed by Telegram bot_id
         self._running: set[int] = set()
@@ -366,6 +380,7 @@ class TenantBotManager:
         )
         dp = Dispatcher(storage=MemoryStorage())
         dp.update.outer_middleware(CorrelationMiddleware(tenant=True))
+        business_engine: Any = None
         try:
             # 1. Prove the credential before anything else. TelegramUnauthorizedError here
             #    is classified and handled by the supervisor (tenant disabled, admins told).
@@ -387,9 +402,15 @@ class TenantBotManager:
             await self._sync_profile_photo(bot, tenant)
             dp.include_router(create_admin_router(
                 db, tenant_settings, log_path=log_file_for_bot(self.log_dir, tenant.bot_id),
-                onboarding=True,
+                onboarding=True, ai_engine=self._ai_engine,
             ))
-            dp.include_router(create_business_router(db, tenant_settings))
+            business_router = create_business_router(
+                db, tenant_settings, auto_retry_rate_limit=self._rate_limit_auto_retry,
+                max_retry_after_seconds=self._rate_limit_max_wait,
+                ai_engine=self._ai_engine,
+            )
+            business_engine = business_router.engine
+            dp.include_router(business_router)
 
             polling = asyncio.create_task(dp.start_polling(
                 bot,
@@ -438,6 +459,8 @@ class TenantBotManager:
             # Do not log exception text: Telegram URLs and HTTP errors can contain bot tokens.
             raise
         finally:
+            if business_engine is not None:
+                await business_engine.aclose()
             await bot.session.close()
             await db.close()
 
