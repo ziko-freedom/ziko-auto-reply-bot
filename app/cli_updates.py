@@ -3,7 +3,6 @@
   ziko update                 interactive: check, show notes, confirm, install (stable)
   ziko update check           installed vs latest stable, release notes, verifiability
   ziko update stable          install the latest stable release (verified)
-  ziko update beta            install main-branch code (UNVERIFIED; explicit consent)
   ziko update history         past updates and rollbacks from the update journal
   ziko update rollback        restore the previous code snapshot (data untouched)
   ziko update verify          check the installed files against the install manifest
@@ -84,7 +83,7 @@ def cmd_interactive(*, installed: str, repo: str, run_update: Callable[..., int]
         if input("Install now? A verified backup is made first. [y/N] ").strip().lower() not in {"y", "yes"}:
             print("Cancelled. Nothing was changed.")
             return 1
-    return run_update(channel="stable")
+    return run_update()
 
 
 def cmd_history(*, data_dir: Path, limit: int = 20, as_json: bool = False) -> int:

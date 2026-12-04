@@ -288,7 +288,6 @@ def render_update_center(status: Mapping[str, object]) -> None:
     current = str(status.get("current", "unknown"))
     reachable = bool(status.get("reachable"))
     stable = str(status.get("stable", "Unavailable")) or "Unavailable"
-    beta = str(status.get("beta", "Unavailable")) or "Unavailable"
     available = bool(status.get("available"))
     state = Text("● Update available", style="ok") if reachable and available else (
         Text("● Up to date", style="ok") if reachable else Text("● Status unavailable", style="warn")
@@ -296,13 +295,11 @@ def render_update_center(status: Mapping[str, object]) -> None:
     console.print(_grid("UPDATE", [
         ("Currently installed", _format_version_badge(current) or current),
         ("Latest stable", _format_version_badge(stable) if stable != "Unavailable" else stable),
-        ("Latest main / beta", beta),
         ("Status", state),
     ], style="#8b5cf6"))
     console.print("[bold cyan]SELECT VERSION[/bold cyan]")
     console.print("[1] Automatic  (latest stable release)")
     console.print("[2] Choose a specific release version")
-    console.print("[3] Beta       (latest main branch - may be unstable)")
     console.print("[0] Back to menu")
 
 

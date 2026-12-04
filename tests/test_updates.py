@@ -102,14 +102,14 @@ def test_interactive_update_never_installs_without_consent(monkeypatch):
     calls = []
     monkeypatch.setattr("sys.stdin", io.StringIO(""))  # not a TTY
     rc, out, _ = run(cli_updates.cmd_interactive, installed="1.5.0", repo="o/r",
-                     fetch=lambda *a: release_json(), run_update=lambda channel: calls.append(channel) or 0)
+                     fetch=lambda *a: release_json(), run_update=lambda: calls.append("stable") or 0)
     assert rc == 1 and calls == [] and "nothing installed" in out
     rc, _o, _e = run(cli_updates.cmd_interactive, installed="1.5.0", repo="o/r", yes=True,
-                     fetch=lambda *a: release_json(), run_update=lambda channel: calls.append(channel) or 0)
+                     fetch=lambda *a: release_json(), run_update=lambda: calls.append("stable") or 0)
     assert rc == 0 and calls == ["stable"]
     calls.clear()
     rc, _o, _e = run(cli_updates.cmd_interactive, installed="1.5.0", repo="o/r", yes=True,
-                     fetch=lambda *a: release_json(assets=()), run_update=lambda channel: calls.append(channel) or 0)
+                     fetch=lambda *a: release_json(assets=()), run_update=lambda: calls.append("stable") or 0)
     assert calls == []  # an unverifiable release is never installed, even with --yes
 
 

@@ -23,7 +23,6 @@
 # Usage (as root):
 #   sudo scripts/update.sh                       # latest stable release
 #   sudo scripts/update.sh --version vX.Y.Z      # specific stable release
-#   sudo scripts/update.sh --channel beta --allow-unverified  # main branch, NOT verified
 #   sudo scripts/update.sh --check               # only report versions
 #   sudo scripts/update.sh --repo OWNER/REPOSITORY
 #
@@ -292,21 +291,6 @@ resolve_latest_tag() {
   printf '%s' "${url##*/}"
 }
 
-resolve_latest_beta_sha() {
-  local api_url="${ZIKO_API_URL:-https://api.github.com}"
-  curl_get -H "Accept: application/vnd.github+json" \
-    -H "X-GitHub-Api-Version: 2022-11-28" \
-    "$api_url/repos/$REPO/commits/main" -o "$WORK/main-commit.json" \
-    || die "cannot query the latest main-branch commit for beta"
-  python3 - "$WORK/main-commit.json" <<'PYCODE'
-import json, re, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-sha = d.get("sha", "")
-if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
-    raise SystemExit("GitHub main branch returned an invalid commit SHA")
-print(sha.lower())
-PYCODE
-}
 
 rollback() {
   [[ "$ROLLING_BACK" -eq 0 ]] || return 0
@@ -505,7 +489,6 @@ main() {
       --repo)    [[ $# -ge 2 ]] || die "--repo needs a value"; REPO="$2"; shift 2 ;;
       --channel) [[ $# -ge 2 ]] || die "--channel needs a value"; CHANNEL="$2"; shift 2 ;;
       --check)   CHECK_ONLY=1; shift ;;
-      --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
       --rollback-to) [[ $# -ge 2 ]] || die "--rollback-to needs a snapshot path"; ROLLBACK_TO="$2"; shift 2 ;;
       --with-data) ROLLBACK_WITH_DATA=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -518,14 +501,7 @@ main() {
   # not readable for them. Work from / so nothing depends on where the operator stood.
   cd / || die "cannot change to /"
   [[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "invalid repository: $REPO"
-  [[ "$CHANNEL" == "stable" || "$CHANNEL" == "beta" || "$CHANNEL" == "dev" ]] || die "channel must be stable or beta"
-  [[ "$CHANNEL" == "dev" ]] && CHANNEL="beta"
-  # Beta snapshots have no release checksum and no build attestation: refuse them unless
-  # the operator explicitly accepts unverified code. --check (read-only) is always allowed.
-  if [[ "$CHANNEL" == "beta" && "$CHECK_ONLY" -eq 0 && "${ALLOW_UNVERIFIED:-0}" -ne 1 ]]; then
-    die "beta is UNVERIFIED code (no SHA-256 release checksum, no build attestation). Re-run with --allow-unverified to accept that risk, or use --channel stable."
-  fi
-  [[ "$CHANNEL" == "beta" && "$CHECK_ONLY" -eq 0 ]] && log "WARNING: installing UNVERIFIED beta code by explicit operator request"
+  [[ "$CHANNEL" == "stable" ]] || die "channel must be stable (beta/dev removed; SEC-03)"
   [[ "$REPO" != "OWNER/REPOSITORY" ]] || die "set the real repository: --repo <owner>/<repo> or ZIKO_REPO"
   local cmd
   for cmd in curl tar sha256sum systemctl runuser flock install age; do
@@ -563,15 +539,8 @@ main() {
   fi
   stage UPDATE_START
   stage RESOLVE
-  local BETA_SHA=""
-  if [[ "$CHANNEL" == "beta" ]]; then
-    [[ -z "$TAG" ]] || die "--version is only supported for stable releases; choose --channel stable"
-    BETA_SHA="$(resolve_latest_beta_sha)"
-    TAG="dev-${BETA_SHA:0:12}"
-  else
-    [[ -n "$TAG" ]] || TAG="$(resolve_latest_tag)"
-    [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid stable release tag: $TAG"
-  fi
+  [[ -n "$TAG" ]] || TAG="$(resolve_latest_tag)"
+  [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid stable release tag: $TAG"
   local current="unknown"
   [[ -f "$ROOT/VERSION" ]] && current="$(tr -d '[:space:]' < "$ROOT/VERSION")"
   current="${current#v}"
@@ -589,14 +558,6 @@ main() {
 
   # ---- download and verify (nothing on this machine is changed yet) ----
   stage DOWNLOAD_VERIFY
-  if [[ "$CHANNEL" == "beta" ]]; then
-    log "downloading latest main-branch snapshot ($BETA_SHA)"
-    curl_get -H "Accept: application/vnd.github+json" \
-      -H "X-GitHub-Api-Version: 2022-11-28" \
-      -o "$WORK/$asset" "$api_url/repos/$REPO/tarball/$BETA_SHA"
-    printf '%s  %s\n' "$(sha256sum "$WORK/$asset" | awk '{print $1}')" "$asset" > "$WORK/SHA256SUMS"
-    log "beta snapshot downloaded over verified HTTPS; pinned commit: $BETA_SHA"
-  else
     [[ -f "$helper" ]] || die "release helper is missing from the installed tree: $helper"
     # The asset name, format and download URLs come from the GitHub Release API,
     # never from a guessed file name. A release without a supported archive stops here.
@@ -618,7 +579,6 @@ main() {
     gh attestation verify "$WORK/$asset" --repo "$REPO" \
       || die "GitHub artifact attestation verification failed - refusing to install"
     log "GitHub build provenance attestation verified"
-  fi
 
   # ---- stage: unpack privately and validate before touching anything ----
   stage STAGE_VALIDATE

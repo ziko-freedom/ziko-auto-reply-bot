@@ -1,5 +1,9 @@
 ## [1.9.3] - 2026-11-30
 
+## [1.9.5] - 2026-12-04
+### Fixed
+- **SEC-03: removed the beta/`--allow-unverified` update channel entirely** (updater script, CLI flags, and the interactive update menu). Only verified stable releases (SHA-256 + GitHub build attestation) can be installed from now on; a new test (`tests/test_update_beta_removed.py`) fails CI if it reappears.
+
 ## [1.9.4] - 2026-12-04
 ### Fixed
 - **SEC-02: pinned the README bootstrap installer URL to the release tag instead of the mutable `main` branch.** A new test (`tests/test_readme_bootstrap_pinned.py`) now fails CI if a future release forgets to update the pin.

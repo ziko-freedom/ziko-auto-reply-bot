@@ -117,7 +117,7 @@ def update_status(force: bool = False) -> dict[str, str | bool]:
         return dict(_UPDATE_STATUS_CACHE[1])
     current = _version()
     result: dict[str, str | bool] = {
-        "current": current, "stable": "", "beta": "",
+        "current": current, "stable": "",
         "available": False, "reachable": False,
     }
     try:
@@ -125,14 +125,9 @@ def update_status(force: bool = False) -> dict[str, str | bool]:
         tag = str(release.get("tag_name", ""))
         if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or release.get("draft"):
             raise ValueError("GitHub latest release has an invalid stable tag")
-        commit = _github_json("commits/main")
-        sha = str(commit.get("sha", ""))
-        if not _SHA_RE.fullmatch(sha):
-            raise ValueError("GitHub main branch returned an invalid commit SHA")
         stable = tag.removeprefix("v")
-        beta = f"dev-{sha[:12].lower()}"
         result.update({
-            "stable": stable, "beta": beta, "reachable": True,
+            "stable": stable, "reachable": True,
             "available": current != stable,
         })
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, urllib.error.URLError):
@@ -759,29 +754,15 @@ def cmd_update(
     yes: bool = False,
     repo: str | None = None,
     version: str | None = None,
-    channel: str = "stable",
     check: bool = False,
-    allow_unverified: bool = False,
 ) -> int:
     ui = _ui()
     script = _script("update.sh")
     if not script:
         return 1
-    if channel == "dev":
-        channel = "beta"
-    if channel not in {"stable", "beta"}:
-        ui.error("Update channel must be stable, beta or dev.")
-        return 2
-    command = ["bash", str(script), "--channel", channel, "--repo", repo or GITHUB_REPO]
+    command = ["bash", str(script), "--channel", "stable", "--repo", repo or GITHUB_REPO]
     if version:
         command += ["--version", version]
-    if channel == "beta" and not check:
-        if not allow_unverified:
-            ui.warn("Beta builds are NOT verified: no release checksum and no build attestation.")
-            if not sys.stdin.isatty() or ui.ask("Type UNVERIFIED to install anyway") != "UNVERIFIED":
-                ui.info("Cancelled. Nothing was changed.")
-                return 1
-        command.append("--allow-unverified")
     if check:
         command.append("--check")
         return _inherit(_privileged(command))
@@ -1166,8 +1147,8 @@ def cmd_help() -> int:
 def _update_dispatch(args: argparse.Namespace) -> int:
     from app import cli_updates
     action = args.action
-    if action is None and (args.check or args.version or args.channel != "stable"):
-        action = "legacy"  # pre-1.5 flags: ziko update --check / --version / --channel
+    if action is None and (args.check or args.version):
+        action = "legacy"  # pre-1.5 flags: ziko update --check / --version
     try:
         installed = resolve_installed_version()
     except RuntimeError as exc:
@@ -1177,17 +1158,15 @@ def _update_dispatch(args: argparse.Namespace) -> int:
     values, _problem = _read_env()
     paths = cli_updates.default_paths(_db_path(values))
     if action == "legacy":
-        return cmd_update(args.yes, args.repo, args.version, args.channel, args.check, args.allow_unverified)
+        return cmd_update(args.yes, args.repo, args.version, args.check)
     if action is None:
         return cli_updates.cmd_interactive(
             installed=installed, repo=repo, yes=args.yes,
-            run_update=lambda channel: cmd_update(True, args.repo, None, channel, False, False))
+            run_update=lambda: cmd_update(True, args.repo, None, False))
     if action == "check":
         return cli_updates.cmd_check(installed=installed, repo=repo, as_json=args.json)
     if action == "stable":
-        return cmd_update(args.yes, args.repo, args.version, "stable", False, False)
-    if action == "beta":
-        return cmd_update(args.yes, args.repo, None, "beta", False, args.allow_unverified)
+        return cmd_update(args.yes, args.repo, args.version, False)
     if action == "history":
         return cli_updates.cmd_history(data_dir=paths["data_dir"], as_json=args.json)
     if action == "logs":
@@ -1226,9 +1205,9 @@ def _build_parser() -> argparse.ArgumentParser:
     upd = sub.add_parser("update", help="Check, install, verify and roll back releases",
                          description="Without ACTION: check for a stable release, show its notes and "
                                      "install it after confirmation.")
-    upd.add_argument("action", nargs="?", choices=("check", "stable", "beta", "history", "rollback",
+    upd.add_argument("action", nargs="?", choices=("check", "stable", "history", "rollback",
                                                    "verify", "logs"),
-                     help="check | stable | beta | history | rollback | verify | logs")
+                     help="check | stable | history | rollback | verify | logs")
     upd.add_argument("run_id", nargs="?", help="with 'logs': a run id from 'ziko update history'")
     upd.add_argument("--json", action="store_true", help="Machine-readable output (check, history, verify, logs)")
     upd.add_argument("--to", metavar="VERSION", help="with 'rollback': a specific earlier version")
@@ -1239,11 +1218,7 @@ def _build_parser() -> argparse.ArgumentParser:
     upd.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
     upd.add_argument("--repo", help="GitHub repository in OWNER/REPOSITORY format")
     upd.add_argument("--version", help="Release tag, e.g. vX.Y.Z")
-    upd.add_argument("--channel", choices=("stable", "beta", "dev"), default="stable",
-                     help="Stable release or latest main-branch beta")
     upd.add_argument("--check", action="store_true", help="Check the selected channel without updating")
-    upd.add_argument("--allow-unverified", action="store_true",
-                     help="Required for beta: accept code with no checksum or build attestation")
     sec = sub.add_parser("security", help="Security audit and key management")
     sec_sub = sec.add_subparsers(dest="security_command", metavar="ACTION")
     sa = sec_sub.add_parser("audit", help="Read-only audit: permissions, hardening, keys, backups, leaked tokens")
@@ -1315,14 +1290,14 @@ def _interactive() -> int:
     def update_center() -> int:
         status = update_status(force=True)
         ui.render_update_center(status)
-        choice = ui.ask("Select [0-3]").strip()
+        choice = ui.ask("Select [0-2]").strip()
         if choice == "0" or not choice:
             return 0
         if choice == "1":
             if not status.get("reachable"):
                 ui.error("GitHub could not be reached. No files were changed.")
                 return 1
-            return cmd_update(yes=True, channel="stable")
+            return cmd_update(yes=True)
         if choice == "2":
             try:
                 releases = available_stable_releases()
@@ -1339,12 +1314,13 @@ def _interactive() -> int:
             if not selected.isdigit() or not 1 <= int(selected) <= len(releases):
                 ui.error("Invalid release selection.")
                 return 2
-            return cmd_update(yes=True, version=releases[int(selected) - 1][0], channel="stable")
+            return cmd_update(yes=True, version=releases[int(selected) - 1][0])
         if choice == "3":
             if not status.get("reachable"):
                 ui.error("GitHub could not be reached. No files were changed.")
                 return 1
-            return cmd_update(yes=True, channel="beta")
+            ui.error("Beta channel was removed (SEC-03: unverified code must not be installable from the menu).")
+            return 2
         ui.error("Choose 0, 1, 2, or 3.")
         return 2
 

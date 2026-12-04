@@ -65,5 +65,5 @@ def test_cli_parser_supports_bot_inventory_and_update_channels() -> None:
     parser = cli._build_parser()
     bots = parser.parse_args(["bots", "list"])
     assert bots.command == "bots" and bots.bots_command == "list"
-    update = parser.parse_args(["update", "--channel", "dev", "--check"])
-    assert update.command == "update" and update.channel == "dev" and update.check is True
+    update = parser.parse_args(["update", "--check"])
+    assert update.command == "update" and update.check is True
