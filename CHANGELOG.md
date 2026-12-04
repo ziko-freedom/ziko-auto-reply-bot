@@ -1,4 +1,8 @@
 ## [1.9.3] - 2026-11-30
+
+## [1.9.4] - 2026-12-04
+### Fixed
+- **SEC-02: pinned the README bootstrap installer URL to the release tag instead of the mutable `main` branch.** A new test (`tests/test_readme_bootstrap_pinned.py`) now fails CI if a future release forgets to update the pin.
 ### Changed
 - **Confirmed on a real server: the v1.9.2 fixes hold.** A second full `pytest` run
   (same Python 3.12.3 / aiogram 3.34 / aiosqlite environment) reported
