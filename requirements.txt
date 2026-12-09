@@ -4,5 +4,5 @@ aiosqlite==0.22.1
 # now imports and uses it directly for the optional AI reply engine (HTTPS calls only).
 aiohttp>=3.9,<4
 rich>=13.7,<15
-cryptography>=46.0.7,<51
+cryptography>=46.0.7,<52
 psutil>=6.1,<8
